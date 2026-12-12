@@ -59,6 +59,7 @@ def main():
     ap.add_argument('--columns', nargs='*', help='tell it which column is what, e.g. id=name sequence=seq split=fold (default: detected)')
     ap.add_argument('--features', nargs='*', help='extra INPUT columns: name=colA,colB (a group = one modality) or bare column names')
     ap.add_argument('--feature-files', nargs='*', help='extra INPUT arrays from files: name=path_column (one .npz per protein, indexed on the structure residues)')
+    ap.add_argument('--force-tsv', help='force fingerprints as a per-residue modality: the normalized-features.tsv of force-fingerprint-analysis (system = protein id). Teacher or student: --set train.teachers=[struct,force]')
     ap.add_argument('--structure', choices=['off', 'on', 'generate'],
                     help='off = pure sequence model; on = use PDB/AlphaFold structures; generate = also fold missing ones with ESMFold. '
                          'Default: train on, predict off (sequence model only)')
@@ -80,6 +81,8 @@ def main():
         cfg['data'].setdefault('columns', {})['sequence' if role == 'seq' else role] = col
     if a.features or a.feature_files:
         cfg['features'] = (cfg.get('features') or []) + parse_cli(a.features, a.feature_files)
+    if a.force_tsv:
+        cfg['forces']['tsv'] = a.force_tsv
     if a.structure and a.cmd != 'predict':
         cfg['structure'].update(use=a.structure != 'off', generate=a.structure == 'generate')
     if a.cmd == 'train' and a.out: cfg['train']['out_dir'] = a.out

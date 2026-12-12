@@ -115,8 +115,86 @@ def structure_confidence():
     print(f"  ok  pLDDT filter: mean pLDDT {hit['plddt']:.1f} kept at {hit['plddt'] - 1:.1f}, ignored at {hit['plddt'] + 1:.1f}; experimental file never filtered", flush=True)
 
 
+def force_alignment():
+    """Force table -> structure residues: truncated tails and a mismatched residue are masked (NaN), NaN dihedrals become 0 + a flag."""
+    from multipeptide import forces
+    tsv = os.path.join(OUT, 'f.tsv')
+    rows = ['system\tresname\tstiff_a_z\tchi1_stiffness_z']
+    for i, (res, chi) in enumerate([('MET', 'nan'), ('ALA', '1.0'), ('GLY', '2.0'), ('SER', '3.0'), ('HSD', '4.0')]):
+        rows.append(f'P\t{res}\t{i + 1}.0\t{chi}')
+    open(tsv, 'w').write('\n'.join(rows) + '\n')
+    data, names = forces.load(dict(tsv=tsv, suffix='_z', groups=None))
+    assert names == ['stiff_a_z', 'chi1_stiffness_z', 'chi1_stiffness_missing'], names
+    X, cov = forces.build_array(data['P'], 'MAGWHKK')        # structure: one residue differs (W vs S), two extra tail residues
+    assert X.shape == (7, 3) and np.isnan(X[3]).all() and np.isnan(X[5:]).all(), 'unmatched/tail residues must be NaN (masked)'
+    assert X[0, 1] == 0 and X[0, 2] == 1 and X[1, 2] == 0 and X[4, 0] == 5, 'NaN dihedral -> 0 + flag; HSD aligns to H'
+    assert abs(cov - 4 / 7) < 1e-9, cov
+    print('  ok  force table alignment: tails masked, NaN dihedral -> 0 + flag, HSD = H', flush=True)
+
+
+def residual_head_init():
+    """model.head=residual starts exactly at the sequence-only prediction, whatever the other modalities see."""
+    import torch
+    from multipeptide.model import MultiPeptide
+    from multipeptide.targets import Target
+    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+    cfg['model']['head'] = 'residual'
+    cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
+    cfg['struct_encoder'].update(dim=32, layers=1, heads=2)
+    t = Target('t', 'binary')
+    torch.manual_seed(0)
+    model = MultiPeptide(cfg, [t]).eval()
+    B, L = 3, 64
+    xyz = torch.cumsum(torch.randn(B, L, 3), 1)
+    batch = dict(mask=torch.ones(B, L, dtype=torch.bool), plm=torch.randn(B, L, 16), sxyz=xyz, smask=torch.ones(B, L, dtype=torch.bool),
+                 has_struct=torch.ones(B, dtype=torch.bool), feat={}, has={})
+    with torch.no_grad():
+        out = model(batch)
+        seq_only = model(batch, use=('seq',))
+        for p in model.expert['struct'].parameters():
+            torch.nn.init.normal_(p)                        # a loud structure expert must still not move the logits while its gain is 0
+        loud = model(batch)
+    assert torch.allclose(out['logits']['t'], out['expert']['seq']['t'], atol=1e-6), 'residual head must start at the sequence expert'
+    assert torch.allclose(out['logits']['t'], seq_only['logits']['t'], atol=1e-6) and torch.allclose(loud['logits']['t'], out['logits']['t'], atol=1e-6)
+    model.gate.data[0, model.mods.index('struct')] = 1.0
+    with torch.no_grad():
+        moved = model(batch)
+    assert not torch.allclose(moved['logits']['t'], out['logits']['t']), 'a non-zero gain must change the prediction'
+    print('  ok  residual head: logits == sequence expert at initialisation; a gain > 0 moves them', flush=True)
+
+
+def checkpoint_equivalence():
+    """train.grad_checkpoint recomputes the graph layers in the backward pass: same loss and same gradients as without it."""
+    import torch
+    from multipeptide.model import MultiPeptide
+    from multipeptide.targets import Target
+    from multipeptide.losses import expert_loss
+    t = Target('t', 'binary'); t.pos_weight = torch.ones(1)
+    B, L = 3, 64
+    torch.manual_seed(0)
+    batch = dict(mask=torch.ones(B, L, dtype=torch.bool), plm=torch.randn(B, L, 16), sxyz=torch.cumsum(torch.randn(B, L, 3), 1) * 2,
+                 smask=torch.ones(B, L, dtype=torch.bool), has_struct=torch.ones(B, dtype=torch.bool), feat={}, has={},
+                 y=dict(t=torch.tensor([[1.], [0.], [1.]])), m=dict(t=torch.ones(B, dtype=torch.bool)))
+    res = []
+    for ck in (False, True):
+        cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+        cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
+        cfg['struct_encoder'].update(dim=32, layers=3, heads=2)
+        cfg['train']['grad_checkpoint'] = ck
+        torch.manual_seed(1)
+        model = MultiPeptide(cfg, [t]).eval()
+        loss = expert_loss(model(batch, use=('struct',), skip_unused=True), batch, [t], only=('struct',))
+        loss.backward()
+        res.append((loss.item(), torch.cat([p.grad.flatten() for p in model.enc['struct'].parameters() if p.grad is not None])))
+    assert abs(res[0][0] - res[1][0]) < 1e-6 and torch.allclose(res[0][1], res[1][1], atol=1e-5), 'checkpointed gradients differ'
+    print('  ok  grad_checkpoint: same loss and gradients as the plain pass', flush=True)
+
+
 if __name__ == '__main__':
     print('offline checks')
+    checkpoint_equivalence()
+    force_alignment()
+    residual_head_init()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
     print('  ok  inspect: an input feature column is removed from the targets')
@@ -139,6 +217,11 @@ if __name__ == '__main__':
     show('B  joint, tabular + array features, group column', b)
     predict('B  predict, sequence only', b, ext, False, 'sequence-only')
     predict('B  predict, --structure on', b, ext, True, 'sequence + structure')
+
+    print('residual head')
+    rr, out = train('A_residual', T2, sets=['model.head=residual', 'loss.gain_l1=0.001'], stdin=subprocess.DEVNULL)
+    show('A  default + model.head=residual (+ L1 on the gains)', rr)
+    predict('A  predict, residual head', rr, CSV, False, 'sequence-only')
 
     print('pure sequence model')
     s, out = train('seq_only', [*T2, '--mode', 'joint', '--structure', 'off'])

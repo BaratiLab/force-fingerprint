@@ -75,7 +75,7 @@ class Resolver:
                 continue
             cov, frac = match(seq, s)
             if best is None or cov > best['coverage']:
-                best = dict(chain=c, coverage=cov, struct_fraction=frac, xyz=xyz, struct_len=len(s), bfac=bfac)
+                best = dict(chain=c, coverage=cov, struct_fraction=frac, xyz=xyz, struct_len=len(s), bfac=bfac, seq=s)
         if not best:
             return None
         if best['coverage'] < self.min_cov or best['struct_fraction'] < self.min_frac:

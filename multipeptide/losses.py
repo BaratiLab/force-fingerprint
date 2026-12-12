@@ -15,10 +15,13 @@ def info_nce(za, zb, scale, groups):
     return 0.5 * (F.cross_entropy(logits, tgt) + F.cross_entropy(logits.T, tgt))
 
 
-def align_loss(out, groups):
-    """Mean symmetric InfoNCE over every pair of available modalities (only proteins having both)."""
+def align_loss(out, groups, skip=()):
+    """Mean symmetric InfoNCE over every pair of available modalities (only proteins having both).
+    A pair of two frozen teachers (`skip`) carries no gradient and is left out."""
     losses = []
     for a, b in itertools.combinations(list(out['z']), 2):
+        if a in skip and b in skip:
+            continue
         ok = out['avail'][a] & out['avail'][b]
         if ok.sum() >= 2:
             losses.append(info_nce(out['z'][a][ok], out['z'][b][ok], out['scale'], groups[ok]))

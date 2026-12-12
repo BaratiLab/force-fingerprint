@@ -39,6 +39,19 @@ struct_encoder:
   rbf: 16
   max_dist: 20.0
 
+force_encoder:               # size of the force-fingerprint teacher/student (per-residue array groups; same message passing as struct_encoder). Defaults = the small original.
+  dim: 64
+  layers: 2
+  heads: 4
+
+forces:                      # per-residue force fingerprints (normalize_features.py output of force-fingerprint-analysis) as a modality named `force`
+  tsv: null                  # path to normalized-features.tsv (also --force-tsv); `system` column = the table's protein id
+  suffix: _z                 # which columns are channels: class-normalised <feature>_z (or '' for the raw columns)
+  groups: null               # null = all; or a list of: stiffness, coupling, facf, chi, kurtosis, slow, motion   (virial_* are consistency checks, never channels)
+  min_coverage: 0.6          # fraction of the structure residues that must get force values (the simulated systems are often truncated at the tails)
+  modality: true             # false = use the force data only to choose the proteins (control run on exactly the same proteins, no force input)
+  require: true              # train/evaluate only on proteins that have force data (the rest are dropped from the run)
+
 features: []               # extra INPUT modalities from other columns/files of your table (any number); usually given on the command line:
                            #   --features chem=logp,charge,mw        a tabular group: numeric/text columns -> one vector per protein
                            #   --feature-files md=md_file            per-protein .npz arrays indexed on the structure's residues (see multipeptide/features.py)
@@ -51,13 +64,18 @@ model:
   domain_dim: 64              # size of the InterPro-domain embedding that guides the structure readout
   head_dropout: 0.2           # in the projection, feature and prediction heads
   modality_dropout: 0.15      # randomly hides a modality so heads work when one is missing
+  head: gated                 # how the modality experts are combined. gated = softmax-weighted average of the available experts (+ interaction MLP).
+                              # residual = logit = E_seq + sum_m g[target,m] * E_m with every gain g starting at 0: training starts exactly at the sequence-only model
+                              # and a modality only moves the prediction where it helps (the sequence expert is never hidden or down-weighted)
 
 loss:                         # L = L_task + lambda_align * L_align
   lambda_align: 1.0           # 0 = no contrastive term
   lambda_expert: 0.5          # weight of the per-modality auxiliary (expert) losses
+  gain_l1: 0.0                # residual head only: L1 penalty on the gains g (shrinks modalities that do not help; try 1e-3 .. 1e-2)
   control_lr: 1.0e-2          # learning rate of the contrastive temperature and the modality gates (they need a larger step than the encoders to move)
 
 train:
+  teachers: [struct]         # modalities trained first, alone, then frozen and used as contrastive targets for the rest (the deployed path). [struct] | [struct, force] | [force] ...
   teacher_epochs: 30         # with structure: max epochs for the frozen-structure-teacher phase (early stopping on its own validation score)
   teacher_dropout: 0.5       # with structure: chance the teacher is hidden from the prediction head, so the structure-free path that is deployed is trained too
   epochs: 100
@@ -69,5 +87,6 @@ train:
   seed: 0
   coord_noise: 0.3
   view_dropout: 0.1          # random residue dropout per branch = augmented 'views' for the contrastive loss
+  grad_checkpoint: false     # recompute the graph layers in the backward pass: ~2x slower, far less memory (needed for the big structure / force teachers)
   n_boot: 200
   out_dir: runs/default

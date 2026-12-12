@@ -72,6 +72,10 @@ def forward_all(model, loader, targets, dev, use=None, control=None, skip_unused
         if control == 'shuffle_struct':     # give every protein another protein's structure: heads that use structure must get worse
             for k in ('sxyz', 'smask', 'has_struct'):
                 b[k] = b[k].roll(1, 0)
+        if control and control.startswith('shuffle_feat:'):   # give every protein another protein's per-residue array (e.g. its force fingerprint)
+            k = control.split(':', 1)[1]
+            b['feat'][k] = {kk: v.roll(1, 0) for kk, v in b['feat'][k].items()}
+            b['has'][k] = b['has'][k].roll(1, 0)
         o = model(to_dev(b, dev), use, skip_unused)
         acc['ids'] += b['ids']; acc['groups'] += b['groups']
         acc['plen'].append(b['mask'].sum(1)); acc['slen'].append(b['smask'].sum(1))
@@ -200,36 +204,45 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     model = MultiPeptide(cfg, targets, len(dv) if dv else 0, fstates).to(dev)
     path_scores = lambda ld, **kw: {k: v['score'] for k, v in score_split(forward_all(model, ld, targets, dev, **kw), targets).items()}
     mods = model.mods
-    teacher = ['struct'] if model.use_struct else []
+    want = t_.get('teachers') or (['struct'] if model.use_struct else [])
+    want = [k for k in want if k != 'struct' or model.use_struct]       # the default [struct] simply means 'no teacher' for a sequence-only run
+    bad = [k for k in want if k not in mods]
+    assert not bad, f'train.teachers {want} names modalities this run does not have: {bad} (have {list(mods)})'
+    teacher = [k for k in mods if k in want]
     student = tuple(m for m in mods if m not in teacher)        # = the deployed, structure-free path
     log(f'[train] {out_dir}: targets={[t.name for t in targets]} modalities={list(mods)} '
         + (f'teacher={teacher} student={list(student)} ' if teacher else 'single phase ') +
         f'params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M device={dev}')
     hist, frozen = [], []
     if teacher:
-        # ---- phase A: the teacher alone, supervised on the targets, then frozen
-        tparams = module_params(model, teacher)
+        # ---- phase A: every teacher modality alone (one phase each), supervised on the targets, then frozen
+        snap, tparams_all = [], []
+        for tk in teacher:
+            tparams = module_params(model, [tk])
 
-        def teacher_loss(m_, bd, gid, ep):
-            out = m_(bd, use=tuple(teacher), skip_unused=True)
-            lu = expert_loss(out, bd, targets, only=teacher)
-            return lu, [0.0, 0.0, lu.item()]
-        h, sc = fit(model, 'teacher', tparams, t_['teacher_epochs'], teacher_loss, tuple(teacher), (tr_l, va_l), targets, cfg, dev, log)
-        hist += h
-        log(f'[teacher] best validation score {sc:.3f} -> frozen')
-        for p in tparams:
-            p.requires_grad_(False)
-        snap = [p.detach().clone() for p in tparams]
-        frozen = [model.enc[k] for k in teacher] + [model.proj[k] for k in teacher] + ([model.dom] if model.dom is not None else [])
+            def teacher_loss(m_, bd, gid, ep, tk=tk):
+                out = m_(bd, use=(tk,), skip_unused=True)
+                lu = expert_loss(out, bd, targets, only=(tk,))
+                return lu, [0.0, 0.0, lu.item()]
+            h, sc = fit(model, f'teacher:{tk}', tparams, t_['teacher_epochs'], teacher_loss, (tk,), (tr_l, va_l), targets, cfg, dev, log)
+            hist += h
+            log(f'[teacher:{tk}] best validation score {sc:.3f} -> frozen')
+            for p in tparams:
+                p.requires_grad_(False)
+            snap += [p.detach().clone() for p in tparams]
+            tparams_all += tparams
+        tparams = tparams_all
+        frozen = [model.enc[k] for k in teacher] + [model.proj[k] for k in teacher] + ([model.dom] if model.dom is not None and 'struct' in teacher else [])
         model.set_drop({k: t_['teacher_dropout'] for k in teacher})
 
     # ---- phase B (or the only phase): everything that is not frozen, contrastively aligned to the teacher space
     def student_loss(m_, bd, gid, ep):
         out = m_(bd)
         lt = task_loss(out, bd, targets)
-        la = align_loss(out, gid) if l_['lambda_align'] > 0 else lt * 0
+        la = align_loss(out, gid, skip=teacher) if l_['lambda_align'] > 0 else lt * 0
         lu = expert_loss(out, bd, targets, only=student)
-        return lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la, [lt.item(), la.item(), lu.item()]
+        reg = l_.get('gain_l1', 0.0) * model.gate.abs().mean() if model.residual and l_.get('gain_l1', 0.0) > 0 else 0.0
+        return lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la + reg, [lt.item(), la.item(), lu.item()]
     h, sc = fit(model, 'student' if teacher else 'train', [p for p in model.parameters() if p.requires_grad], t_['epochs'], student_loss,
                 student, (tr_l, va_l), targets, cfg, dev, log, frozen=frozen)
     hist += h
@@ -256,6 +269,8 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         for u in mods:           # the full model with one extra feature group removed: what it adds on top of the rest
             if u not in ('seq', 'struct'):
                 ctrl[f'without_{u}'] = path_scores(ld, use=tuple(m_ for m_ in mods if m_ != u))
+                if model.fstates[u]['kind'] == 'array':     # the same group taken from another protein: if the heads use it this must hurt
+                    ctrl[f'{u}_shuffled'] = path_scores(ld, control=f'shuffle_feat:{u}')
         res[name]['_controls'] = ctrl
         res[name]['_alignment'] = alignment_report(full)
         res[name]['_gates'] = full['gates']
@@ -329,7 +344,8 @@ def predict(run_dir, csv, out_csv, structure='off', sets=(), log=print):
     res['structure_used'] = ['none (sequence-only)' if (seq_only or not r['struct']) else r['struct']['source'] for r in recs]
     for model, targets, ck in members:
         c = ck['cfg']
-        use = tuple(m for m in model.mods if m != 'struct') if seq_only else None
+        gone = set(c['train'].get('teachers') or ['struct']) | {'struct'}
+        use = tuple(m for m in model.mods if m not in gone) if seq_only else None
         ld = DataLoader(ProteinSet(recs, None, plm, False, 0, ck['domains'], ck['features']),
                         batch_size=c['train']['batch_size'], collate_fn=functools.partial(collate, targets=targets, fstates=ck['features']))
         acc = forward_all(model, ld, targets, dev, use, skip_unused=seq_only)

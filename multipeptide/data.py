@@ -10,6 +10,7 @@ from torch.utils.data import Dataset, Sampler
 from .columns import clean_seq, detect
 from .features import encode_tabular, fit_array, fit_tabular, load_array, resolve_path
 from .fetch import Resolver
+from . import forces as forces_mod
 from .plm import seq_key
 from .targets import Target, _clean, infer_kind
 
@@ -81,7 +82,7 @@ def resolve_structures(df, cols, cfg, log=print):
     for i, r in df.iterrows():
         seq = clean_seq(r[cols['sequence']])
         row = {k: get(r, k) for k in ('structure_file', 'pdb_id', 'chain_id', 'uniprot_id')}
-        key = hashlib.md5('|'.join([seq, *row.values(), *resolver.order, str(s.get('min_plddt'))]).encode()).hexdigest()
+        key = hashlib.md5('|'.join(['v2', seq, *row.values(), *resolver.order, str(s.get('min_plddt'))]).encode()).hexdigest()
         if key not in cache:
             hit, notes = resolver.resolve(row, seq, key)
             cache[key] = dict(hit=hit, notes=notes)
@@ -195,7 +196,25 @@ def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_
     keep = ~(bad | long_)
     df, seqs = df[keep].reset_index(drop=True), seqs[keep].reset_index(drop=True)
     use_struct = cfg['structure']['use'] if lookup_structures is None else lookup_structures
+    fc = cfg.get('forces') or {}
+    assert not (fc.get('tsv') and with_targets and not use_struct), \
+        'forces.tsv is set but structure is off: force arrays are indexed on the structure residues, so they need the structure modality (use --structure on)'
+    if fc.get('tsv') and with_targets and fc.get('require', True):        # keep only the proteins that have force data
+        have = set(forces_mod.load(fc)[0])
+        k = df[cols['id']].isin(have).values
+        log(f'[forces] require=true: keeping the {int(k.sum())} of {len(df)} proteins with force data')
+        df, seqs = df[k].reset_index(drop=True), seqs[k].reset_index(drop=True)
     structs = resolve_structures(df, cols, cfg, log) if use_struct else [None] * len(df)
+    if fc.get('tsv') and fc.get('modality', True) and not any(s_.get('name') == 'force' for s_ in cfg.get('features') or []):
+        cfg['features'] = (cfg.get('features') or []) + [dict(name='force', file_column='__force_file')]
+    if fc.get('tsv'):
+        files, _ = forces_mod.prepare(df, cols, structs, cfg, log) if use_struct else ([''] * len(df), None)
+        df['__force_file'] = files
+        if with_targets and fc.get('require', True):                       # drop proteins whose force array could not be built
+            k = np.array([bool(f_) for f_ in files])
+            if not k.all():
+                df, seqs = df[k].reset_index(drop=True), seqs[k].reset_index(drop=True)
+                structs = [h for h, kk in zip(structs, k) if kk]
 
     recs = []
     for i, r in df.iterrows():

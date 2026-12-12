@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def view_mask(mask, p, training):
@@ -62,6 +63,17 @@ class SeqEncoder(nn.Module):
 
 
 # ----------------------------------------------------------------------------- graph
+def run_layers(layers, h, args, ckpt):
+    """Apply the message-passing layers. ckpt (train.grad_checkpoint): recompute each layer's activations in the backward pass instead of storing them
+    (about 2x the compute for a fraction of the memory: lets much deeper/wider graph networks train at the same batch size). Frozen layers store nothing anyway."""
+    for layer in layers:
+        if ckpt and torch.is_grad_enabled() and any(p.requires_grad for p in layer.parameters()):
+            h = checkpoint(layer, h, *args, use_reentrant=False)
+        else:
+            h = layer(h, *args)
+    return h
+
+
 def rbf(d, n, max_dist):
     mu = torch.linspace(0, max_dist, n, device=d.device)
     return torch.exp(-((d.unsqueeze(-1) - mu) / (max_dist / n)) ** 2)
@@ -159,9 +171,9 @@ class StructEncoder(nn.Module):
     """Residue contact graph (CA-CA < cutoff) -> invariant geometric GNN -> pooled readout (domain-guided when a domain embedding is given).
     Geometry only (distances, sequence offsets, backbone angles/torsions): the branch cannot see residue identity, so
     sequence<->structure alignment is a genuine cross-modal task and the structure may come from any source."""
-    def __init__(self, g, dropout, guide_dim=None, view_drop=0.0):
+    def __init__(self, g, dropout, guide_dim=None, view_drop=0.0, ckpt=False):
         super().__init__()
-        self.view_drop = view_drop
+        self.view_drop, self.ckpt = view_drop, ckpt
         dim = g['dim']
         self.geo = nn.Linear(4, dim)
         self.node0 = nn.Parameter(torch.zeros(dim))
@@ -174,8 +186,7 @@ class StructEncoder(nn.Module):
         xyz, mask = batch['sxyz'], view_mask(batch['smask'], self.view_drop, self.training)
         e, nbr, nmask = self.edges(xyz, mask)
         h = self.geo(ca_geometry(xyz, batch['smask'])) + self.node0
-        for layer in self.layers:
-            h = layer(h, e, nbr, nmask)
+        h = run_layers(self.layers, h, (e, nbr, nmask), self.ckpt)
         return self.pool(self.norm(h), mask, guide=guide)
 
 
@@ -193,8 +204,9 @@ class ArrayEncoder(nn.Module):
     """Per-residue values from files (indexed on the structure's residues) -> readout. Values are embedded, refined by a GNN on the structure's
     contact graph (+ typed edges to the strongest `pair` partners when given), then pooled with the optional residue `prior`;
     an optional protein-level `vec` is added to the readout. Which keys exist is decided by the data, not by the code."""
-    def __init__(self, st, dim, g, dropout=0.1, layers=2, heads=4, k_pair=8):
+    def __init__(self, st, dim, g, dropout=0.1, layers=2, heads=4, k_pair=8, ckpt=False):
         super().__init__()
+        self.ckpt = ckpt
         self.inp = nn.Sequential(nn.Linear(st['dim'] + 1, dim), nn.GELU(), nn.Linear(dim, dim))
         self.edges = EdgeBuilder(g['k_neighbors'], g.get('cutoff', 10.0), g['rbf'], g['max_dist'], kc=k_pair if st['has_pair'] else 0)
         self.layers = nn.ModuleList(GeoLayer(dim, self.edges.edge_dim, heads, dropout) for _ in range(layers))
@@ -206,8 +218,7 @@ class ArrayEncoder(nn.Module):
         mask = batch['smask']
         h = self.inp(torch.cat([f['x'], f['xmask'].unsqueeze(-1).float()], -1))
         e, nbr, nmask = self.edges(batch['sxyz'], mask, f.get('pair'))
-        for layer in self.layers:
-            h = layer(h, e, nbr, nmask)
+        h = run_layers(self.layers, h, (e, nbr, nmask), self.ckpt)
         m = mask & f['xmask']
         m = torch.where(m.any(1, keepdim=True), m, mask)               # never an all-masked row
         out = self.pool(self.norm(h), m, prior=f['prior'])
@@ -250,13 +261,15 @@ class MultiPeptide(nn.Module):
         self.enc['seq'] = SeqEncoder(s['dim'], s['layers'], s['heads'], m['dropout'], s['plm_dim'], view_drop=vd)
         dims['seq'] = s['dim']
         if self.use_struct:
-            self.enc['struct'] = StructEncoder(g, m['dropout'], dd if self.dom is not None else None, view_drop=vd)
+            self.enc['struct'] = StructEncoder(g, m['dropout'], dd if self.dom is not None else None, view_drop=vd, ckpt=tr.get('grad_checkpoint', False))
             dims['struct'] = g['dim']
         for name, st in self.fstates.items():
             assert st['kind'] == 'tabular' or self.use_struct, f"feature group {name!r} holds per-residue arrays, which need the structure modality (model.modalities must include struct)"
-            self.enc[name] = TabularEncoder(2 * st['dim'], fdim, m['head_dropout']) if st['kind'] == 'tabular' else \
-                ArrayEncoder(st, fdim, g, m['head_dropout'])
-            dims[name] = fdim
+            fe = cfg.get('force_encoder') or {}                    # size of the per-residue array encoders (force fingerprints); tabular groups use feature_dim
+            d_ = fdim if st['kind'] == 'tabular' else fe.get('dim', fdim)
+            self.enc[name] = TabularEncoder(2 * st['dim'], d_, m['head_dropout']) if st['kind'] == 'tabular' else \
+                ArrayEncoder(st, d_, g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4), ckpt=tr.get('grad_checkpoint', False))
+            dims[name] = d_
         self.mods = tuple(dims)
         self.dims = dims
         self.proj = nn.ModuleDict({k: Projection(d, m['proj_dim'], m['head_dropout']) for k, d in dims.items()})
@@ -264,6 +277,9 @@ class MultiPeptide(nn.Module):
         self.logit_scale = nn.Parameter(torch.tensor(math.log(1 / INIT_TEMPERATURE)))
         self.max_logit_scale = math.log(MAX_LOGIT_SCALE)
         self.mod_drop = m['modality_dropout']
+        self.head = m.get('head', 'gated')
+        assert self.head in ('gated', 'residual'), f"model.head must be 'gated' or 'residual', got {self.head!r}"
+        self.residual = self.head == 'residual'
         self.drop_p = None
         self.targets = list(targets)
         self.outs = [max(t.dim, 1) for t in targets]
@@ -309,16 +325,25 @@ class MultiPeptide(nn.Module):
         av = self.available(batch)
         keep = torch.stack([av[k] & (k in use) for k in self.mods], 1)
         p = torch.full((len(self.mods),), float(self.mod_drop)) if self.drop_p is None else self.drop_p
+        si = self.mods.index('seq')
         if self.training and float(p.max()) > 0:
             kept = keep & ~(torch.rand_like(keep.float()) < p.to(keep.device))
+            if self.residual:
+                kept[:, si] = keep[:, si]                                            # the sequence expert is the base: never hidden
             keep = torch.where(kept.any(1, keepdim=True), kept, keep)               # never drop everything
         hn = [self.pre_norm[k](h[k]) if k in h else torch.zeros(B, self.dims[k], device=keep.device) for k in self.mods]
         x = self.trunk(torch.cat([a * keep[:, i:i + 1] for i, a in enumerate(hn)], -1))
         logit = self.int_head(x)
         ex = torch.stack([self.expert[k](hn[i]) if k in h else torch.zeros(B, sum(self.outs), device=keep.device)
                           for i, k in enumerate(self.mods)], 1)                                      # [B,M,sum(outs)]
-        gl = self.gate.unsqueeze(0).expand(len(keep), -1, -1).masked_fill(~keep.unsqueeze(1), float('-inf'))
-        w = torch.nan_to_num(torch.softmax(gl, -1))                                              # [B,T,M]; 0 if nothing available
+        if self.residual:       # logit = E_seq + sum_m g[t,m] * E_m ; g starts at 0, so training starts at the sequence-only model
+            one = torch.ones_like(self.gate).unsqueeze(0)
+            g = torch.where(keep[:, si:si + 1].unsqueeze(1), self.gate.unsqueeze(0), one)      # without sequence (teacher-only paths) a modality speaks for itself
+            is_seq = torch.zeros(len(self.mods), dtype=torch.bool, device=keep.device); is_seq[si] = True
+            w = torch.where(is_seq, one, g) * keep.unsqueeze(1).float()                         # [B,T,M]
+        else:
+            gl = self.gate.unsqueeze(0).expand(len(keep), -1, -1).masked_fill(~keep.unsqueeze(1), float('-inf'))
+            w = torch.nan_to_num(torch.softmax(gl, -1))                                          # [B,T,M]; 0 if nothing available
         per_t = torch.split(ex, self.outs, -1)
         logit = logit + torch.cat([(w[:, ti].unsqueeze(-1) * per_t[ti]).sum(1) for ti in range(len(self.outs))], -1)
         return dict(h=h, z=z, avail=av, scale=self.logit_scale.clamp(max=self.max_logit_scale).exp(), gate=w,
