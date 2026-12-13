@@ -76,8 +76,8 @@ loss:                         # L = L_task + lambda_align * L_align
 
 train:
   teachers: [struct]         # modalities trained first, alone, then frozen and used as contrastive targets for the rest (the deployed path). [struct] | [struct, force] | [force] ...
-  teacher_epochs: 30         # with structure: max epochs for the frozen-structure-teacher phase (early stopping on its own validation score)
-  teacher_dropout: 0.5       # with structure: chance the teacher is hidden from the prediction head, so the structure-free path that is deployed is trained too
+  teacher_epochs: 30         # max epochs of each teacher's own phase (early stopping on its own validation score)
+  teacher_dropout: 0.5       # chance a teacher is hidden from the prediction head, so the teacher-free path that is deployed is trained too
   epochs: 100
   batch_size: 32
   lr: 3.0e-4

@@ -77,6 +77,21 @@ def build_array(entry, st_seq):
     return X, float(ok.mean())
 
 
+def has_data(fc, ids):
+    """Boolean array over `ids`: which proteins appear in the force table."""
+    known = load(fc)[0]
+    return np.array([i in known for i in ids])
+
+
+def attach(df, cols, structs, cfg, use_struct, log=print):
+    """Add df['__force_file'] (path of the protein's force array, '' = none) and register the `force` feature group
+    (unless forces.modality is false: then the force table only chooses the proteins). Arrays need the structure, so without one nothing is built."""
+    fc = cfg['forces']
+    if fc.get('modality', True) and not any(f.get('name') == 'force' for f in cfg.get('features') or []):
+        cfg['features'] = (cfg.get('features') or []) + [dict(name='force', file_column='__force_file')]
+    df['__force_file'] = prepare(df, cols, structs, cfg, log)[0] if use_struct else ''
+
+
 def prepare(df, cols, structs, cfg, log=print):
     """Write one array per protein; -> (list of file paths ('' = none), keep mask). structs[i] is the resolved structure (with `seq`) or None."""
     fc = cfg['forces']

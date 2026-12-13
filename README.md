@@ -146,14 +146,14 @@ runs/default/
 ```
 Metrics (each target uses its own): regression - Spearman (also Pearson, R2, RMSE, MAE); binary - AUROC (AUPRC, MCC, accuracy); multiclass - macro-F1 (accuracy, majority baseline); multilabel - Fmax (AUPR).
 The headline scores are for the **deployed, structure-free path**, with 95% group-bootstrap intervals. `results.json` adds `_with_structure` (the same model when a protein's structure is used), `_only` (each modality alone),
-`_gates` (learned weight of each modality), `_controls` (`struct_shuffled`: every protein given another protein's structure - if the model really uses structure this must hurt; `without_<group>` for extra inputs)
+`_gates` (learned weight of each modality), `_controls` (`struct_shuffled`: every protein given another protein's structure - if the model really uses structure this must hurt; for extra inputs `without_<group>`, and for per-residue array groups `<group>_shuffled`: the group taken from another protein)
 and `_alignment` (how well sequence and structure agree in the shared space, including retrieval among length-matched candidates, which is the honest number).
 
 ## 8. How it works (short)
 
 * **Sequence side:** frozen ESM-2 (35M) residue embeddings -> a small transformer -> one vector per protein.
-* **Structure side:** a C-alpha contact graph (CA-CA < 10 A, 24 nearest) with a geometry-only network (distances, backbone angles, sequence offsets). It never sees residue letters, so matching a sequence to its structure is a real task.
-* **Teacher/student training (when structure is used):** (A) the structure network is trained alone on your targets, then **frozen**; (B) the sequence side and the heads are trained with the frozen structure space as a fixed contrastive target
+* **Structure side:** a C-alpha contact graph (CA-CA < 10 A, 24 nearest) with a network over geometry only (distances, backbone angles, sequence offsets). It never sees residue letters, so matching a sequence to its structure is a real task. When the table has an `interpro` column, the pooling of the readout is also guided by the protein's InterPro domains (DPFunc-style); that is the only non-geometric input.
+* **Teacher/student training (when structure is used):** (A) the structure network (encoder and its expert head) is trained alone on your targets, then **frozen**; (B) the sequence side and the heads are trained with the frozen structure encoder as the contrastive target (its small projection head keeps training, so the target space is learned and not a random projection)
   (a protein's sequence and structure vectors must match each other more than other proteins'; relatives are not used as negatives; batches group similar lengths so protein length cannot be used as a shortcut) and with the structure randomly hidden
   from the head, so the structure-free path that is deployed is trained too.
 * **Prediction heads:** every modality has its own expert head, per-target gates weight the experts over the modalities a protein has, and a zero-initialised interaction term learns only the residual. This keeps a gradient flowing to every encoder

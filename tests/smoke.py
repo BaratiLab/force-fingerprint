@@ -207,6 +207,7 @@ if __name__ == '__main__':
     a, out = train('A_default', T3, stdin=subprocess.DEVNULL)               # no --mode, no terminal -> recommended per_target; structure on -> staged
     assert 'using the recommended per_target' in out and os.path.isdir(os.path.join(a, 'per_target')), out[-800:]
     assert '[domain] InterPro guide on' in out, 'the demo table has an interpro column, so the domain guide must be on'
+    assert 'the projection head stays trainable' in out and 'teacher weights identical after phase B (frozen)' in out, 'teacher must freeze its encoder/expert and keep a trainable projection'
     show('A  default: staged, --mode omitted -> per_target', a)
     predict('A  predict, default', a, CSV, False, 'sequence-only')
 

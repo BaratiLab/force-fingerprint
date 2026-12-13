@@ -17,7 +17,8 @@ def info_nce(za, zb, scale, groups):
 
 def align_loss(out, groups, skip=()):
     """Mean symmetric InfoNCE over every pair of available modalities (only proteins having both).
-    A pair of two frozen teachers (`skip`) carries no gradient and is left out."""
+    A pair of two teachers (`skip`) is left out: their encoders are frozen, and aligning their projection heads to each other would not teach the
+    sequence model anything."""
     losses = []
     for a, b in itertools.combinations(list(out['z']), 2):
         if a in skip and b in skip:

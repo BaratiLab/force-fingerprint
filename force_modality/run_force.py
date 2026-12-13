@@ -44,14 +44,14 @@ def main():
     out, py = os.path.abspath(a.out), sys.executable
     os.makedirs(out, exist_ok=True)
     sets = [f'data.min_label_count={a.min_count}', *a.set]
-    common = ['--csv', os.path.abspath(a.table), '--targets', f'{TARGET}:multilabel', '--mode', 'per_target', '--force-tsv', os.path.abspath(a.tsv)]
+    common = ['--csv', os.path.abspath(a.table), '--targets', f'{TARGET}:multilabel', '--mode', 'per_target']
+    with_forces = [*common, '--force-tsv', os.path.abspath(a.tsv)]
     preds = {}
     for name in [v for v in a.variants.split(',') if v]:
         d = os.path.join(out, name)
         plain = name == 'seq_only'
-        flags = [x for i, x in enumerate(common) if not (plain and (x == '--force-tsv' or common[i - 1] == '--force-tsv'))]
         if not (os.path.isdir(d) and os.listdir(d)):
-            run([py, 'mp.py', 'train', *flags, '--structure', 'off' if plain else 'on', '--out', d, '--set', *sets, *VARIANTS[name]], a.dry_run)
+            run([py, 'mp.py', 'train', *(common if plain else with_forces), '--structure', 'off' if plain else 'on', '--out', d, '--set', *sets, *VARIANTS[name]], a.dry_run)
         for mode, label in (('off', 'sequence only'), ('on', 'structure + forces at inference')):
             if mode == 'on' and name in ('struct', 'seq_only'):
                 continue

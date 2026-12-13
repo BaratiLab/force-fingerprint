@@ -169,8 +169,9 @@ class GeoLayer(nn.Module):
 
 class StructEncoder(nn.Module):
     """Residue contact graph (CA-CA < cutoff) -> invariant geometric GNN -> pooled readout (domain-guided when a domain embedding is given).
-    Geometry only (distances, sequence offsets, backbone angles/torsions): the branch cannot see residue identity, so
-    sequence<->structure alignment is a genuine cross-modal task and the structure may come from any source."""
+    Residue features are geometry only (distances, sequence offsets, backbone angles/torsions): the branch cannot see residue identity, so
+    sequence<->structure alignment is a genuine cross-modal task and the structure may come from any source. The only non-geometric input
+    is the optional InterPro-domain guide of the pooling (on whenever the table has an `interpro` column)."""
     def __init__(self, g, dropout, guide_dim=None, view_drop=0.0, ckpt=False):
         super().__init__()
         self.view_drop, self.ckpt = view_drop, ckpt
@@ -241,7 +242,8 @@ class Projection(nn.Module):
 class MultiPeptide(nn.Module):
     """Modalities: seq | struct | any feature groups (tabular columns / array files).  Each modality m gives a readout h_m.
 
-    Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities.
+    Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities (a frozen teacher's
+                        projection head stays trainable, see pipeline.train_model).
     Prediction        : logits = MLP_int([h_1..h_M]) + sum_m w_m * E_m(h_m)
                           E_m : per-modality expert head, supervised on its own (auxiliary loss) so every encoder receives gradient
                                 even when another modality already fits the training set;
@@ -263,13 +265,15 @@ class MultiPeptide(nn.Module):
         if self.use_struct:
             self.enc['struct'] = StructEncoder(g, m['dropout'], dd if self.dom is not None else None, view_drop=vd, ckpt=tr.get('grad_checkpoint', False))
             dims['struct'] = g['dim']
+        fe = cfg.get('force_encoder') or {}                        # size of the per-residue array encoders (force fingerprints); tabular groups use feature_dim
         for name, st in self.fstates.items():
-            assert st['kind'] == 'tabular' or self.use_struct, f"feature group {name!r} holds per-residue arrays, which need the structure modality (model.modalities must include struct)"
-            fe = cfg.get('force_encoder') or {}                    # size of the per-residue array encoders (force fingerprints); tabular groups use feature_dim
-            d_ = fdim if st['kind'] == 'tabular' else fe.get('dim', fdim)
-            self.enc[name] = TabularEncoder(2 * st['dim'], d_, m['head_dropout']) if st['kind'] == 'tabular' else \
-                ArrayEncoder(st, d_, g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4), ckpt=tr.get('grad_checkpoint', False))
-            dims[name] = d_
+            assert st['kind'] == 'tabular' or self.use_struct, f"feature group {name!r} holds per-residue arrays, which need the structure modality (structure.use must be true: --structure on)"
+            if st['kind'] == 'tabular':
+                self.enc[name], dims[name] = TabularEncoder(2 * st['dim'], fdim, m['head_dropout']), fdim
+            else:
+                dims[name] = fe.get('dim', fdim)
+                self.enc[name] = ArrayEncoder(st, dims[name], g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4),
+                                              ckpt=tr.get('grad_checkpoint', False))
         self.mods = tuple(dims)
         self.dims = dims
         self.proj = nn.ModuleDict({k: Projection(d, m['proj_dim'], m['head_dropout']) for k, d in dims.items()})
@@ -293,14 +297,33 @@ class MultiPeptide(nn.Module):
     def _split(self, x):
         return {t.name: v for t, v in zip(self.targets, torch.split(x, self.outs, -1))}
 
+    def needs_structure(self, k):
+        """The structure model and every per-residue array group (indexed on the structure's residues) exist only for proteins that have a structure."""
+        return k == 'struct' or (k in self.fstates and self.fstates[k]['kind'] == 'array')
+
     def available(self, batch):
         B = batch['mask'].shape[0]
         av = {'seq': torch.ones(B, dtype=torch.bool, device=batch['mask'].device)}
         if self.use_struct:
             av['struct'] = batch['has_struct']
-        for name, st in self.fstates.items():
-            av[name] = batch['has'][name] & (batch['has_struct'] if st['kind'] == 'array' else True)
+        for name in self.fstates:
+            av[name] = batch['has'][name] & (batch['has_struct'] if self.needs_structure(name) else True)
         return av
+
+    def expert_weights(self, keep):
+        """[B,T,M] weight of each modality's expert in each target's logit (0 for a modality that is not kept).
+        gated   : softmax of the learned gates over the kept modalities.
+        residual: the sequence expert has weight 1 and every other modality its own gain g (starting at 0), so training starts at the sequence-only
+                  model. On a path without the sequence (a teacher alone) the remaining modality speaks for itself, with weight 1."""
+        if not self.residual:
+            gl = self.gate.unsqueeze(0).expand(len(keep), -1, -1).masked_fill(~keep.unsqueeze(1), float('-inf'))
+            return torch.nan_to_num(torch.softmax(gl, -1))                                       # 0 if nothing is kept
+        si = self.mods.index('seq')
+        one = torch.ones_like(self.gate).unsqueeze(0)
+        gain = torch.where(keep[:, si:si + 1].unsqueeze(1), self.gate.unsqueeze(0), one)
+        is_seq = torch.zeros(len(self.mods), dtype=torch.bool, device=keep.device)
+        is_seq[si] = True
+        return torch.where(is_seq, one, gain) * keep.unsqueeze(1).float()
 
     def set_drop(self, probs=None):
         """Per-modality probability of hiding a modality during training (default: model.modality_dropout for all).
@@ -325,10 +348,10 @@ class MultiPeptide(nn.Module):
         av = self.available(batch)
         keep = torch.stack([av[k] & (k in use) for k in self.mods], 1)
         p = torch.full((len(self.mods),), float(self.mod_drop)) if self.drop_p is None else self.drop_p
-        si = self.mods.index('seq')
         if self.training and float(p.max()) > 0:
             kept = keep & ~(torch.rand_like(keep.float()) < p.to(keep.device))
             if self.residual:
+                si = self.mods.index('seq')
                 kept[:, si] = keep[:, si]                                            # the sequence expert is the base: never hidden
             keep = torch.where(kept.any(1, keepdim=True), kept, keep)               # never drop everything
         hn = [self.pre_norm[k](h[k]) if k in h else torch.zeros(B, self.dims[k], device=keep.device) for k in self.mods]
@@ -336,14 +359,7 @@ class MultiPeptide(nn.Module):
         logit = self.int_head(x)
         ex = torch.stack([self.expert[k](hn[i]) if k in h else torch.zeros(B, sum(self.outs), device=keep.device)
                           for i, k in enumerate(self.mods)], 1)                                      # [B,M,sum(outs)]
-        if self.residual:       # logit = E_seq + sum_m g[t,m] * E_m ; g starts at 0, so training starts at the sequence-only model
-            one = torch.ones_like(self.gate).unsqueeze(0)
-            g = torch.where(keep[:, si:si + 1].unsqueeze(1), self.gate.unsqueeze(0), one)      # without sequence (teacher-only paths) a modality speaks for itself
-            is_seq = torch.zeros(len(self.mods), dtype=torch.bool, device=keep.device); is_seq[si] = True
-            w = torch.where(is_seq, one, g) * keep.unsqueeze(1).float()                         # [B,T,M]
-        else:
-            gl = self.gate.unsqueeze(0).expand(len(keep), -1, -1).masked_fill(~keep.unsqueeze(1), float('-inf'))
-            w = torch.nan_to_num(torch.softmax(gl, -1))                                          # [B,T,M]; 0 if nothing available
+        w = self.expert_weights(keep)
         per_t = torch.split(ex, self.outs, -1)
         logit = logit + torch.cat([(w[:, ti].unsqueeze(-1) * per_t[ti]).sum(1) for ti in range(len(self.outs))], -1)
         return dict(h=h, z=z, avail=av, scale=self.logit_scale.clamp(max=self.max_logit_scale).exp(), gate=w,

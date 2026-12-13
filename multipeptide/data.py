@@ -183,39 +183,45 @@ def attach_features(recs, df, states, base_dirs):
                 r['ffile'][st['name']] = resolve_path(df[st['file_column']][r['row']], base_dirs) if st['file_column'] in df.columns else ''
 
 
-def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_structures=None):
-    """CSV -> (records, fitted targets, fitted feature groups). `feature_state` re-uses statistics fitted by a trained run;
-    structures are looked up when structure.use is on unless `lookup_structures` says otherwise."""
-    d = cfg['data']
-    df, cols = read_table(cfg, log)
+def clean_sequences(df, cols, d, log):
+    """Drop rows whose sequence is invalid or longer than data.max_len. -> (df, cleaned sequences)"""
     seqs = df[cols['sequence']].map(clean_seq)
     bad = seqs.map(lambda s: len(s) < 5 or not set(s) <= VALID_AA)
     long_ = seqs.str.len() > d['max_len']
     if (bad | long_).any():
         log(f'[data] dropping {int(bad.sum())} invalid and {int(long_.sum())} sequences longer than {d["max_len"]} aa')
     keep = ~(bad | long_)
-    df, seqs = df[keep].reset_index(drop=True), seqs[keep].reset_index(drop=True)
-    use_struct = cfg['structure']['use'] if lookup_structures is None else lookup_structures
-    fc = cfg.get('forces') or {}
-    assert not (fc.get('tsv') and with_targets and not use_struct), \
-        'forces.tsv is set but structure is off: force arrays are indexed on the structure residues, so they need the structure modality (use --structure on)'
-    if fc.get('tsv') and with_targets and fc.get('require', True):        # keep only the proteins that have force data
-        have = set(forces_mod.load(fc)[0])
-        k = df[cols['id']].isin(have).values
-        log(f'[forces] require=true: keeping the {int(k.sum())} of {len(df)} proteins with force data')
-        df, seqs = df[k].reset_index(drop=True), seqs[k].reset_index(drop=True)
-    structs = resolve_structures(df, cols, cfg, log) if use_struct else [None] * len(df)
-    if fc.get('tsv') and fc.get('modality', True) and not any(s_.get('name') == 'force' for s_ in cfg.get('features') or []):
-        cfg['features'] = (cfg.get('features') or []) + [dict(name='force', file_column='__force_file')]
-    if fc.get('tsv'):
-        files, _ = forces_mod.prepare(df, cols, structs, cfg, log) if use_struct else ([''] * len(df), None)
-        df['__force_file'] = files
-        if with_targets and fc.get('require', True):                       # drop proteins whose force array could not be built
-            k = np.array([bool(f_) for f_ in files])
-            if not k.all():
-                df, seqs = df[k].reset_index(drop=True), seqs[k].reset_index(drop=True)
-                structs = [h for h, kk in zip(structs, k) if kk]
+    return df[keep].reset_index(drop=True), seqs[keep].reset_index(drop=True)
 
+
+def keep_rows(keep, df, seqs, structs=None):
+    """Select rows of the parallel (table, sequences, structures) by a boolean mask."""
+    structs = None if structs is None else [h for h, k in zip(structs, keep) if k]
+    return df[keep].reset_index(drop=True), seqs[keep].reset_index(drop=True), structs
+
+
+def add_structures_and_forces(df, seqs, cols, cfg, use_struct, with_targets, log):
+    """Look up the structures, and when a force table is set attach the force arrays. In training (forces.require) only proteins that have
+    force data are kept. -> (df, seqs, structs)"""
+    fc = cfg.get('forces') or {}
+    use_forces = bool(fc.get('tsv'))
+    require = use_forces and with_targets and fc.get('require', True)
+    assert not (use_forces and with_targets and not use_struct), \
+        'forces.tsv is set but structure is off: force arrays are indexed on the structure residues, so they need the structure modality (use --structure on)'
+    if require:
+        known = forces_mod.has_data(fc, df[cols['id']])
+        log(f'[forces] require=true: keeping the {int(known.sum())} of {len(df)} proteins with force data')
+        df, seqs, _ = keep_rows(known, df, seqs)
+    structs = resolve_structures(df, cols, cfg, log) if use_struct else [None] * len(df)
+    if use_forces:
+        forces_mod.attach(df, cols, structs, cfg, use_struct, log)
+        if require:                                                        # drop proteins whose force array could not be built
+            df, seqs, structs = keep_rows((df['__force_file'] != '').values, df, seqs, structs)
+    return df, seqs, structs
+
+
+def make_records(df, seqs, structs, cols, d):
+    """One record per protein: sequence, structure, user group, InterPro domains (the groups and labels are added later)."""
     recs = []
     for i, r in df.iterrows():
         h = structs[i]
@@ -224,15 +230,12 @@ def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_
                          sxyz=None if h is None else torch.from_numpy(h['xyz']),
                          user_group=r[cols['group']] if cols['group'] else '',
                          ipr=[x for x in r[cols['interpro']].split(d['delimiter']) if x] if cols['interpro'] else []))
-    recs = assign_groups(recs)
-    base_dirs = [os.path.dirname(os.path.abspath(d['csv'])), d.get('root') or '.']
-    if not with_targets:
-        attach_features(recs, df, feature_state or [], base_dirs)
-        return recs, [], feature_state or []
-    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], cfg['train']['seed'])
-    train_mask = np.array([r['split'] == 'train' for r in recs])
-    assert train_mask.sum() > 0, 'no training rows'
+    return assign_groups(recs)
 
+
+def fit_targets(df, cols, cfg, train_mask, log):
+    """Fit one Target per usable label column on the training split."""
+    d = cfg['data']
     targets = []
     found, skipped = usable_targets(df, cols, cfg)
     for name, why in skipped:
@@ -245,12 +248,35 @@ def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_
         except AssertionError as e:                  # e.g. no label frequent enough in the training split
             log(f'[targets] skipping {name!r}: {e}')
     assert targets, 'no usable target columns'
-    fstates = feature_state
-    if fstates is None:
-        fstates = []
-        for spec in cfg.get('features') or []:
-            fstates.append(fit_tabular(spec, df, train_mask, d['max_classes']) if spec.get('columns')
-                           else fit_array(spec, df, train_mask, base_dirs))
+    return targets
+
+
+def fit_features(df, cfg, train_mask, base_dirs):
+    """Fit one state (statistics, channel names) per feature group in config `features`, on the training split."""
+    d = cfg['data']
+    return [fit_tabular(spec, df, train_mask, d['max_classes']) if spec.get('columns') else fit_array(spec, df, train_mask, base_dirs)
+            for spec in cfg.get('features') or []]
+
+
+def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_structures=None):
+    """CSV -> (records, fitted targets, fitted feature groups). `feature_state` re-uses statistics fitted by a trained run;
+    structures are looked up when structure.use is on unless `lookup_structures` says otherwise."""
+    d = cfg['data']
+    df, cols = read_table(cfg, log)
+    df, seqs = clean_sequences(df, cols, d, log)
+    use_struct = cfg['structure']['use'] if lookup_structures is None else lookup_structures
+    df, seqs, structs = add_structures_and_forces(df, seqs, cols, cfg, use_struct, with_targets, log)
+    recs = make_records(df, seqs, structs, cols, d)
+    base_dirs = [os.path.dirname(os.path.abspath(d['csv'])), d.get('root') or '.']
+    if not with_targets:                                               # inference: the statistics come from the trained run
+        attach_features(recs, df, feature_state or [], base_dirs)
+        return recs, [], feature_state or []
+
+    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], cfg['train']['seed'])
+    train_mask = np.array([r['split'] == 'train' for r in recs])
+    assert train_mask.sum() > 0, 'no training rows'
+    targets = fit_targets(df, cols, cfg, train_mask, log)
+    fstates = feature_state if feature_state is not None else fit_features(df, cfg, train_mask, base_dirs)
     attach_features(recs, df, fstates, base_dirs)
     for st in fstates:
         have = sum(r['feat'][st['name']] is not None for r in recs) if st['kind'] == 'tabular' else sum(bool(r['ffile'][st['name']]) for r in recs)
