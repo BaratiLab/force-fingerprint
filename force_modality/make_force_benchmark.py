@@ -7,8 +7,7 @@ Every row is a `system` of the force table; nothing else is added and nothing is
 
 Rows: the `system`s of the force table. Sequence + accession: the UniProt cache of the DPFunc filter. Labels: DPFunc's own molecular-function terms
 for the protein (only the three GO root terms are removed, as in build_benchmark_tables.py's `full` table). Structure: the local file when there is
-one, else empty (the model then looks the protein up by UniProt id: PDB / AlphaFold). No split column: the study keeps the proteins that have a
-structure and enough force coverage and splits those (group-aware 80/10/10, seed 0), so the split covers exactly the proteins that are used."""
+one, else empty (the model then looks the protein up by UniProt id: PDB / AlphaFold). No split column: the study splits all of these proteins (group-aware 80/10/10, seed 0)."""
 import argparse
 import os
 

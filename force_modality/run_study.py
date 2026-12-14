@@ -1,8 +1,8 @@
 """End-to-end force multi-modality study (one linear pipeline).
 
 Data: exactly the proteins of the force table (every row of --table is a `system` of --tsv; labels are DPFunc's molecular-function
-annotations). The table's own split column is ignored: the proteins that are usable (a structure and enough force coverage) are split
-group-aware 80/10/10 by the training code, and every variant sees the same proteins and splits.
+annotations), with no filtering. The table's own split column is ignored: the proteins are split group-aware 80/10/10 by the training
+code, and every variant sees the same proteins and splits. Structures: local files, then AlphaFold DB.
 
 Flow
   1. Train each variant (naive CA GNN, no InterPro) on the force proteins.
@@ -39,38 +39,37 @@ import pandas as pd
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 TARGET = 'go_terms'
 
-# Settings shared by every variant. The study aligns nothing contrastively (no joint phase, no InfoNCE): a teacher can only reach the
-# sequence path through the task loss and the residual gains.
+# Settings shared by every variant. Nothing filters proteins: structures come from the local files and AlphaFold DB (any pLDDT, any coverage),
+# `forces.require=false` keeps proteins whose force array cannot be built (their force input is masked), so every variant sees all proteins of
+# the table. The study aligns nothing contrastively (no joint phase, no InfoNCE): a teacher can only reach the sequence path through the
+# task loss and the residual gains.
 COMMON = [
     'data.min_label_count=10',
     'train.grad_checkpoint=true',
     'structure.domains=false',
-    'structure.min_plddt=0',
+    'structure.sources=[file,alphafold]', 'structure.min_plddt=0', 'structure.min_coverage=0',
+    'forces.require=false', 'forces.min_coverage=0',
     'struct_encoder.dim=256', 'struct_encoder.layers=8', 'struct_encoder.heads=8',
     'force_encoder.dim=256', 'force_encoder.layers=8', 'force_encoder.heads=8',
     'train.teacher_dropout=0.5',
     'train.joint_epochs=0', 'loss.lambda_align=0',
 ]
-RESIDUAL = ['model.head=residual', 'loss.gain_l1=0.001']                       # sequence + gated-by-gain teachers
+RESIDUAL = ['model.head=residual', 'loss.gain_l1=0.001']                       # sequence + teachers weighted by learned gains
 CEILING = ['model.head=gated', 'train.teacher_dropout=0.0']                    # a teacher alone may own the prediction (upper bound of that modality)
-STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true', 'forces.modality=false']
+STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
 FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
-# Every variant is trained with the force table: `forces.require` then keeps exactly the proteins that have usable force arrays, so all arms
-# see the same training / validation proteins. Where force is not a modality (`forces.modality=false`) the table only chooses the proteins.
-# `structure.as_modality=false` loads the coordinates (needed to check force coverage) but builds no structure encoder.
-NO_FORCE = ['forces.modality=false']
 
-# name -> (what was trained, extra --set); every variant is trained with --structure on and --force-tsv
+# name -> (structure flag of `mp.py train`, uses the force table, what was trained, extra --set)
 VARIANTS = {
-    'seq':              ('sequence', ['train.teachers=[]', 'structure.as_modality=false', *NO_FORCE, 'model.head=residual']),
-    'res_struct':       ('sequence+structure', [*STRUCT, *RESIDUAL]),
-    'res_force':        ('sequence+force', [*FORCE, *RESIDUAL]),
-    'res_struct_force': ('sequence+structure+force', ['train.teachers=[struct,force]', 'structure.as_modality=true', *RESIDUAL]),
-    'struct_only':      ('structure_ceiling', [*STRUCT, *CEILING]),
-    'force_only':       ('force_ceiling', [*FORCE, *CEILING]),
-    'force_stiffness':  ('force_ceiling[stiffness]', [*FORCE, *CEILING, 'forces.groups=[stiffness]']),
-    'force_coupling':   ('force_ceiling[coupling]', [*FORCE, *CEILING, 'forces.groups=[coupling]']),
-    'force_chi':        ('force_ceiling[chi]', [*FORCE, *CEILING, 'forces.groups=[chi]']),
+    'seq':              ('off', False, 'sequence', ['train.teachers=[]', 'model.head=residual']),
+    'res_struct':       ('on', False, 'sequence+structure', [*STRUCT, *RESIDUAL]),
+    'res_force':        ('on', True, 'sequence+force', [*FORCE, *RESIDUAL]),
+    'res_struct_force': ('on', True, 'sequence+structure+force', ['train.teachers=[struct,force]', 'structure.as_modality=true', *RESIDUAL]),
+    'struct_only':      ('on', False, 'structure_ceiling', [*STRUCT, *CEILING]),
+    'force_only':       ('on', True, 'force_ceiling', [*FORCE, *CEILING]),
+    'force_stiffness':  ('on', True, 'force_ceiling[stiffness]', [*FORCE, *CEILING, 'forces.groups=[stiffness]']),
+    'force_coupling':   ('on', True, 'force_ceiling[coupling]', [*FORCE, *CEILING, 'forces.groups=[coupling]']),
+    'force_chi':        ('on', True, 'force_ceiling[chi]', [*FORCE, *CEILING, 'forces.groups=[chi]']),
 }
 
 DEFAULT_VARIANTS = ','.join(VARIANTS)
@@ -92,6 +91,7 @@ def main():
     ap.add_argument('--table', required=True, help='benchmark table of the force proteins (make_force_benchmark.py); its split column is ignored')
     ap.add_argument('--tsv', required=True, help='normalized-features.tsv (force fingerprints)')
     ap.add_argument('--out', default='runs/study')
+    ap.add_argument('--cache-dir', default='cache', help='embeddings, structures and force arrays; shared between studies so nothing is downloaded twice')
     ap.add_argument('--min-count', type=int, default=10)
     ap.add_argument('--variants', default=DEFAULT_VARIANTS)
     ap.add_argument('--set', nargs='*', default=[])
@@ -104,7 +104,7 @@ def main():
     unknown = [n for n in names if n not in VARIANTS]
     assert not unknown, f'unknown variants {unknown}; choose from {list(VARIANTS)}'
     os.makedirs(out, exist_ok=True)
-    sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={out}/cache', *COMMON, *a.set]
+    sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={a.cache_dir}', *COMMON, *a.set]
     table_in = os.path.join(out, 'table_input.csv')
     if not dry:
         pd.read_csv(a.table, dtype=str).fillna('').drop(columns='split', errors='ignore').to_csv(table_in, index=False)
@@ -114,7 +114,8 @@ def main():
     for name in names:
         d = os.path.join(out, name)
         if not (a.skip_train and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
-            run([py, 'mp.py', 'train', *common, '--structure', 'on', '--force-tsv', tsv, '--out', d, '--set', *sets, *VARIANTS[name][1]], dry)
+            structure, uses_force, _, extra = VARIANTS[name]
+            run([py, 'mp.py', 'train', *common, '--structure', structure, *(['--force-tsv', tsv] if uses_force else []), '--out', d, '--set', *sets, *extra], dry)
 
     # 2. one protein set and split for everything that follows
     table_used, test_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'test_proteins.csv')
@@ -124,8 +125,7 @@ def main():
     # 3. predict: sequence only, and the modalities the variant was trained with
     preds = {}
     for name in names:
-        train_mods, extra = VARIANTS[name]
-        needs_force = 'forces.modality=false' not in extra            # force is one of this variant's modalities
+        _, needs_force, train_mods, extra = VARIANTS[name]
         d = os.path.join(out, name)
         lab = score_label(name, train_mods, 'sequence')
         preds[lab] = os.path.join(out, f'pred_{name}_seq_{TARGET}_probs.npz')
@@ -150,7 +150,7 @@ def main():
     if dry or a.skip_analyze:
         return
     run([py, 'force_modality/analyze_modalities.py', '--tsv', tsv, '--runs', out, '--out', os.path.join(out, 'modality_analysis'),
-         '--cache-dir', f'{out}/cache', '--variants', a.variants], False)
+         '--cache-dir', a.cache_dir, '--variants', a.variants], False)
     run([py, 'force_modality/export_gains.py', '--runs', out, '--out', os.path.join(out, 'gains'), '--variants', a.variants], False)
     dest = os.path.join(ROOT, 'force_modality', 'out')                     # copies of the main tables
     os.makedirs(dest, exist_ok=True)

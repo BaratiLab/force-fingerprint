@@ -47,7 +47,9 @@ def _http(method, url, retries=3, **kw):
 class Resolver:
     def __init__(self, cfg, base_dirs):
         s = cfg['structure']
-        self.order = ORDER + (['esmfold'] if s.get('generate') else [])
+        sources = list(s.get('sources') or ORDER)
+        assert all(x in ORDER for x in sources), f'structure.sources {sources}: choose from {ORDER}'
+        self.order = sources + (['esmfold'] if s.get('generate') else [])
         self.min_cov, self.min_frac = s['min_coverage'], MIN_STRUCT_FRACTION
         self.search_identity, self.search_rows, self.search_max_chains = PDB_SEARCH_IDENTITY, PDB_SEARCH_ROWS, PDB_SEARCH_MAX_CHAINS
         self.min_plddt = s.get('min_plddt', 0.0)

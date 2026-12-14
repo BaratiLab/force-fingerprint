@@ -105,7 +105,7 @@ Commands: `inspect` (offline check), `prepare` (fetch structures + embed), `trai
 
 ## 4. How structures are found, and the confidence filter
 
-For each protein the sources are tried in a fixed order and the first that covers at least 80% of your sequence wins: your `structure_file` -> your `pdb_id` -> an RCSB search by your sequence -> AlphaFold DB for your
+For each protein the sources are tried in a fixed order (`structure.sources` keeps a subset, e.g. `[file, alphafold]`) and the first that covers at least `structure.min_coverage` (0.8) of your sequence wins: your `structure_file` -> your `pdb_id` -> an RCSB search by your sequence -> AlphaFold DB for your
 `uniprot_id` -> (only with `--structure generate`) ESMFold. Experimental structures are preferred over predicted ones. AlphaFold DB is a **lookup** of existing predictions, so it works only when the table has a `uniprot_id`.
 
 AlphaFold and ESMFold store their confidence (pLDDT) in the file's B-factor column. A model whose **mean pLDDT is below 70** is ignored and that protein trains and predicts on its sequence alone. This also applies to

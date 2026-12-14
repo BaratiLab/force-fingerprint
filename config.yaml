@@ -21,7 +21,8 @@ structure:
   domains: false                 # false = naive structure GNN (no InterPro-guided pooling). true = use an `interpro` column as a domain guide when present
   generate: false                # true = fold proteins that have no structure with the ESMFold API (<=400 aa; sends the sequence to api.esmatlas.com) (--structure generate)
   # sources are tried in this fixed order, the first that covers your sequence wins: structure_file column -> pdb_id column ->
-  # RCSB sequence search -> AlphaFold DB (uniprot_id column) -> ESMFold (only with generate)
+  # RCSB sequence search -> AlphaFold DB (uniprot_id column) -> ESMFold (only with generate). `sources` keeps a subset of the first four, e.g. [file, alphafold]
+  sources: [file, pdb_id, pdb_search, alphafold]
   min_plddt: 70.0                # AlphaFold/ESMFold models whose mean pLDDT is below this are ignored (that protein then uses the sequence model only); 0 = no filter
   min_coverage: 0.8              # fraction of your sequence a structure must explain
 

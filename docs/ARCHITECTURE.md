@@ -9,9 +9,9 @@ The design rule: **the sequence model is what gets deployed**; structure and for
 
 1. `normalized-features.tsv`: one row per simulated residue; `system` is the protein id; the channels are the class-normalised `*_z` features (stiffness, coupling, chi, kurtosis, ...; virial columns are consistency checks, never channels).
 2. `force_modality/make_force_benchmark.py` joins those systems to sequences and GO molecular-function labels taken from DPFunc's own benchmark manifest (only the three GO root terms removed), with no curation filters: `force_modality/out/force_all.csv`. Every row is a system of the force table; nothing is added or simulated, and the table carries no split.
-3. Structures come from a local file, then the PDB, then AlphaFold DB. The study sets `structure.min_plddt=0` so no model is filtered away.
-4. `multipeptide/forces.py` aligns each MD residue string to the structure's C-alpha sequence. Truncated tails and unmatched residues are masked, chi NaNs become 0 plus a missing flag, and a protein needs `forces.min_coverage` of its residues covered.
-5. **Usable proteins and the split.** Only the proteins with a structure and enough force coverage are kept (this can be fewer than the systems in the table). Those are then split group-aware 80/10/10 (seed 0; relatives by shared PDB entry or 4-mer similarity stay together), so the split covers exactly the proteins that are used. The number kept is printed by the study (`[study] N proteins ...`) and listed in each run's `proteins.csv`.
+3. Structures: the local file where there is one (165 proteins), otherwise the AlphaFold DB model of the protein's UniProt accession (`structure.sources=[file,alphafold]`). The study accepts any pLDDT and any coverage (`structure.min_plddt=0`, `structure.min_coverage=0`), so no model is filtered away.
+4. `multipeptide/forces.py` aligns each MD residue string to the structure's C-alpha sequence. Truncated tails and unmatched residues are masked, chi NaNs become 0 plus a missing flag, and the study sets `forces.min_coverage=0`, so any protein with at least one matched residue gets an array.
+5. **No filtering, one split.** All proteins of the table are used (`forces.require=false`). A protein whose force array cannot be built (no structure found, or no matched residue) simply has its force input masked. The proteins are split group-aware 80/10/10 (seed 0; relatives by 4-mer similarity stay together). The count and the split are printed by the study (`[study] N proteins ...`) and listed in each run's `proteins.csv`.
 
 Labels, the GO vocabulary (terms seen in at least `--min-count` training proteins) and the metrics (protein-centric Fmax and AUPR, as in CAFA and DPFunc) are the same as in the DPFunc benchmark of `benchmark/`, so numbers are produced by the same scorer.
 
@@ -52,7 +52,7 @@ The study turns phase J and the contrastive term off in every variant (`joint_ep
 
 ## 5. Variants
 
-One protein set, one split, one scorer. Every variant is trained with the force table, so `forces.require` keeps exactly the usable proteins and all variants train, validate and test on the same ones (variants where force is not a modality use the table only to choose them). Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split. A sequence-only or structure-only prediction does not need force data.
+One protein set, one split, one scorer. Every variant trains, validates and tests on all proteins of the table, with the same split. Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split. A sequence-only or structure-only prediction does not need force data.
 
 | Variant | Trained with | Head | Question |
 |---|---|---|---|

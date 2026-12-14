@@ -108,7 +108,7 @@ def prepare(df, cols, structs, cfg, log=print):
             why['no structure'] = why.get('no structure', 0) + 1
         else:
             X, cov = build_array(data[pid], h['seq'])
-            if cov < fc.get('min_coverage', 0.6):
+            if cov <= 0 or cov < fc.get('min_coverage', 0.6):         # never an array without a single matched residue
                 why['low coverage'] = why.get('low coverage', 0) + 1
             else:
                 path = os.path.join(outdir, f'{pid}_{tag}.npz')
