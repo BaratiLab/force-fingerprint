@@ -1,6 +1,14 @@
 # generated / local: never commit
 .venv/
+.conda-env/
 cache/
 runs/
+logs/
 __pycache__/
 *.pyc
+*.pptx
+
+# large local datasets (not part of the code tree)
+normalized-features.tsv
+data_branch/
+benchmark_tables/slide11/

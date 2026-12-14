@@ -17,12 +17,12 @@ def info_nce(za, zb, scale, groups):
 
 def align_loss(out, groups, skip=()):
     """Mean symmetric InfoNCE over every pair of available modalities (only proteins having both).
-    A pair of two teachers (`skip`) is left out: their encoders are frozen, and aligning their projection heads to each other would not teach the
-    sequence model anything."""
+
+    `skip` is retained for API compatibility but ignored: every pair of modalities in `out['z']`
+    contributes, including teacher–teacher pairs, so seq / struct / force share one joint space."""
+    del skip  # joint embedding: never drop a modality pair
     losses = []
     for a, b in itertools.combinations(list(out['z']), 2):
-        if a in skip and b in skip:
-            continue
         ok = out['avail'][a] & out['avail'][b]
         if ok.sum() >= 2:
             losses.append(info_nce(out['z'][a][ok], out['z'][b][ok], out['scale'], groups[ok]))

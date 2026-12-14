@@ -91,8 +91,18 @@ def forward_all(model, loader, targets, dev, use=None, control=None, skip_unused
         acc[k] = cat(acc[k])
     acc['plen'], acc['slen'] = torch.cat(acc['plen']).numpy(), torch.cat(acc['slen']).numpy()
     acc['mlen'] = {k: acc['slen'] if model.needs_structure(k) else acc['plen'] for k in model.mods}
-    w = (gsum / gn.clamp(min=1)).numpy()       # mean learned gate weight of each modality, per target, over the proteins that have it
-    acc['gates'] = {t.name: {k: float(w[ti, mi]) for mi, k in enumerate(model.mods)} for ti, t in enumerate(model.targets)}
+    w = (gsum / gn.clamp(min=1)).numpy()
+    if model.residual:
+        # w is [n_logits, M]; report mean |gain| per target column / modality (seq is always 1)
+        acc['gates'] = {}
+        off = 0
+        for t, d in zip(model.targets, model.outs):
+            block = w[off:off + d]
+            acc['gates'][t.name] = {k: float(abs(block[:, mi]).mean()) for mi, k in enumerate(model.mods)}
+            off += d
+        acc['residual_gains'] = model.residual_gains()
+    else:
+        acc['gates'] = {t.name: {k: float(w[ti, mi]) for mi, k in enumerate(model.mods)} for ti, t in enumerate(model.targets)}
     return acc
 
 
@@ -124,11 +134,14 @@ def teacher_modules(model, k):
 
 
 def pick_teachers(cfg, model):
-    """train.teachers restricted to this run's modalities; the default [struct] simply means 'no teacher' for a sequence-only run."""
-    want = cfg['train'].get('teachers') or ['struct']
-    want = [k for k in want if k != 'struct' or model.use_struct]
-    unknown = [k for k in want if k not in model.mods]
-    assert not unknown, f'train.teachers {want} names modalities this run does not have: {unknown} (have {list(model.mods)})'
+    """train.teachers restricted to this run's modalities. Missing modalities are skipped quietly.
+    Explicit empty list [] means no teachers (single-phase seq training). None / missing defaults to [struct]."""
+    raw = cfg['train'].get('teachers', None)
+    want = ['struct'] if raw is None else list(raw)
+    have = set(model.mods)
+    skipped = [k for k in want if k not in have]
+    if skipped:
+        print(f'[train] skipping teachers not in this run: {skipped} (have {list(model.mods)})')
     return [k for k in model.mods if k in want]
 
 
@@ -187,8 +200,9 @@ def fit(model, name, params, epochs, loss_fn, val_use, loaders, targets, cfg, de
     return hist, best
 
 
-def fit_teacher(model, tk, loaders, targets, cfg, dev, log):
-    """Phase A for one teacher modality: train its frozen-to-be modules alone on the targets (its expert head), then freeze them. -> history"""
+def fit_teacher(model, tk, loaders, targets, cfg, dev, log, freeze=True):
+    """Phase A for one teacher modality: train its encoder/norm/expert alone on the targets.
+    When freeze=True (struct/force), those modules are frozen afterwards. Seq is warmed up but never frozen."""
     params = [p for m in teacher_modules(model, tk) for p in m.parameters()]
 
     def loss_fn(m_, bd, gid, ep):
@@ -196,9 +210,34 @@ def fit_teacher(model, tk, loaders, targets, cfg, dev, log):
         lu = expert_loss(out, bd, targets, only=(tk,))
         return lu, [0.0, 0.0, lu.item()]
     hist, score = fit(model, f'teacher:{tk}', params, cfg['train']['teacher_epochs'], loss_fn, (tk,), loaders, targets, cfg, dev, log)
-    log(f'[teacher:{tk}] best validation score {score:.3f} -> frozen (the projection head stays trainable)')
-    for p in params:
-        p.requires_grad_(False)
+    if freeze:
+        for p in params:
+            p.requires_grad_(False)
+        log(f'[teacher:{tk}] best validation score {score:.3f} -> frozen (the projection head stays trainable)')
+    else:
+        log(f'[teacher:{tk}] best validation score {score:.3f} -> kept trainable (deploy path)')
+    return hist
+
+
+def fit_joint(model, loaders, targets, cfg, dev, log):
+    """Phase J: all modalities trainable; expert loss on every modality + full pairwise InfoNCE into one joint space.
+    Early-stops on the sequence-only validation path (the eventual deploy path)."""
+    t_, l_ = cfg['train'], cfg['loss']
+    epochs = int(t_.get('joint_epochs', 0) or 0)
+    if epochs <= 0 or l_.get('lambda_align', 0) <= 0:
+        return []
+    params = [p for p in model.parameters() if p.requires_grad]
+    log(f'[joint] aligning modalities {list(model.mods)} for up to {epochs} epochs (full pairwise InfoNCE)')
+
+    def loss_fn(m_, bd, gid, ep):
+        out = m_(bd)
+        lu = expert_loss(out, bd, targets)
+        la = align_loss(out, gid)
+        loss = l_['lambda_expert'] * lu + l_['lambda_align'] * la
+        return loss, [0.0, la.item(), lu.item()]
+
+    hist, score = fit(model, 'joint', params, epochs, loss_fn, ('seq',), loaders, targets, cfg, dev, log)
+    log(f'[joint] best seq-only validation score {score:.3f}')
     return hist
 
 
@@ -230,15 +269,16 @@ def evaluate_run(model, targets, loaders, student, dev, t_, out_dir):
         full = forward_all(model, ld, targets, dev)                  # every modality, structure where a protein has one
         head = forward_all(model, ld, targets, dev, student)         # the deployed path
         res[name] = score_split(head, targets, t_['n_boot'])
-        if model.use_struct:
-            res[name]['_with_structure'] = score_split(full, targets, t_['n_boot'])
-        res[name]['_only'] = {u: path_scores(ld, use=(u,)) for u in model.mods}      # what each modality carries on its own
+        # train-modality path (= everything the model was trained with) vs seq-only deploy path
+        if set(model.mods) != {'seq'}:
+            res[name]['_train_modalities'] = score_split(full, targets, t_['n_boot'])
+        res[name]['_only'] = {u: path_scores(ld, use=(u,)) for u in model.mods}
         ctrl = {}
-        if model.use_struct:     # give every protein another (similar-length) protein's structure: if the heads use structure this must hurt
+        if model.struct_modality:
             ctrl['struct_shuffled'] = path_scores(ld, control='shuffle_struct')
-        for u in model.fstates:  # the full model with one extra feature group removed: what it adds on top of the rest
+        for u in model.fstates:
             ctrl[f'without_{u}'] = path_scores(ld, use=tuple(m_ for m_ in model.mods if m_ != u))
-            if model.fstates[u]['kind'] == 'array':     # the same group taken from another protein: if the heads use it this must hurt
+            if model.fstates[u]['kind'] == 'array':
                 ctrl[f'{u}_shuffled'] = path_scores(ld, control=f'shuffle_feat:{u}')
         res[name]['_controls'] = ctrl
         res[name]['_alignment'] = alignment_report(full)
@@ -261,65 +301,83 @@ def write_predictions(head, targets, path):
 
 
 def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
-    """With teachers (train.teachers, default the structure model): (A) each teacher modality is trained alone on the targets (encoder + its expert
-       head) and then FROZEN; (B) the other modalities and the heads are trained on the targets plus a contrastive term towards the frozen teachers,
-       so what the teachers know is distilled into the sequence model. The teacher's projection head stays trainable in (B) (like a locked tower
-       with a trained head: it receives no gradient in (A), so freezing it would leave a random projection as the contrastive target). A teacher
-       is randomly hidden from the prediction head so the teacher-free path is trained too; model selection uses that path (sequence-first: a
-       new protein needs no structure or MD). Other non-sequence modalities are students: trained jointly, hidden at random at rate
-       model.modality_dropout, and needed at prediction. Without teachers: a single phase."""
+    """Three-phase multi-teacher training when train.teachers is set:
+
+      A) expert warmup per listed teacher modality (seq included when listed);
+      J) joint alignment: all modalities co-adapt with full pairwise InfoNCE;
+      freeze) struct/force (never seq) encoder/norm/expert locked; their projection heads stay trainable;
+      B) deploy-path training: task + full pairwise align + student experts; model selection on seq-only.
+
+    Seq is always part of the deploy path even when listed as a teacher. Without teachers: a single phase."""
     t_, l_ = cfg['train'], cfg['loss']
     random.seed(t_['seed']); np.random.seed(t_['seed']); torch.manual_seed(t_['seed'])
     dev = device()
     os.makedirs(out_dir, exist_ok=True)
-    dv = domain_vocab(recs, cfg['data']['domain_min_count']) if cfg['structure']['use'] and any(r['ipr'] for r in recs) else []
+    use_domains = bool(cfg['structure'].get('domains', False)) and bool(cfg['structure'].get('as_modality', True))
+    dv = domain_vocab(recs, cfg['data']['domain_min_count']) if use_domains and any(r['ipr'] for r in recs) else []
     if dv:
         log(f'[domain] InterPro guide on: {len(dv)} domains (train split, seen >= {cfg["data"]["domain_min_count"]}x)')
+    elif cfg['structure'].get('use') and cfg['structure'].get('as_modality', True):
+        log('[domain] InterPro guide off (structure.domains=false): naive structure GNN')
+    if cfg['structure'].get('use') and not cfg['structure'].get('as_modality', True):
+        log('[structure] as_modality=false: coords loaded for force/geometry only; no structure encoder')
     loaders = make_loaders(recs, plm, dv, fstates, targets, t_)
     model = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
     teacher = pick_teachers(cfg, model)
-    student = tuple(m for m in model.mods if m not in teacher)        # = the deployed, structure-free path
+    # Seq is never frozen: even if listed as a teacher it remains the deploy / student path.
+    freeze_teachers = [k for k in teacher if k != 'seq']
+    student = tuple(dict.fromkeys(['seq'] + [m for m in model.mods if m not in freeze_teachers]))
     log(f'[train] {out_dir}: targets={[t.name for t in targets]} modalities={list(model.mods)} '
-        + (f'teacher={teacher} student={list(student)} ' if teacher else 'single phase ') +
+        + (f'teacher={teacher} freeze={freeze_teachers} student={list(student)} ' if teacher else 'single phase ') +
         f'params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M device={dev}')
 
-    # ---- phase A: every teacher modality alone (one phase each), supervised on the targets, then frozen
+    # ---- phase A: expert warmup per teacher (seq stays trainable)
     hist = []
     for tk in teacher:
-        hist += fit_teacher(model, tk, loaders[:2], targets, cfg, dev, log)
-    frozen = [m_ for k in teacher for m_ in teacher_modules(model, k)]
-    frozen_params = [p for m_ in frozen for p in m_.parameters()]
-    snapshot = [p.detach().clone() for p in frozen_params]
-    # Hide a teacher from the head at rate teacher_dropout, so the teacher-free path that is deployed is trained too. A student modality other than
-    # the sequence (e.g. forces as an input) is hidden at the normal modality dropout, so the head also knows 'that modality is absent'
-    # (a protein without such data). The sequence is never hidden.
+        hist += fit_teacher(model, tk, loaders[:2], targets, cfg, dev, log, freeze=False)
+
+    # ---- phase J: joint pairwise alignment into one embedding space (all still trainable)
+    hist += fit_joint(model, loaders[:2], targets, cfg, dev, log)
+
+    # ---- freeze non-seq teachers after joint align (projection heads stay trainable)
+    frozen, frozen_params, snapshot = [], [], []
+    for k in freeze_teachers:
+        mods = teacher_modules(model, k)
+        frozen.extend(mods)
+        for p in (p for m_ in mods for p in m_.parameters()):
+            p.requires_grad_(False)
+            frozen_params.append(p)
+            snapshot.append(p.detach().clone())
+        log(f'[teacher:{k}] frozen after joint phase (the projection head stays trainable)')
+
+    # Hide frozen teachers at teacher_dropout; non-seq students at modality_dropout. Sequence is never hidden.
     drop = {k: model.mod_drop for k in student if k != 'seq'}
-    drop.update({k: t_['teacher_dropout'] for k in teacher})
-    if teacher:
+    drop.update({k: t_['teacher_dropout'] for k in freeze_teachers})
+    if freeze_teachers:
         model.set_drop(drop)
 
-    # ---- phase B (or the only phase): everything that is not frozen, contrastively aligned to the teacher space
-    gain_l1 = l_.get('gain_l1', 0.0) if model.residual else 0.0           # residual head only: shrink the gains of modalities that do not help
+    # ---- phase B: distill into the seq deploy path with full pairwise joint alignment
+    gain_l1 = l_.get('gain_l1', 0.0) if model.residual else 0.0
 
     def student_loss(m_, bd, gid, ep):
         out = m_(bd)
         lt = task_loss(out, bd, targets)
-        la = align_loss(out, gid, skip=teacher) if l_['lambda_align'] > 0 else lt * 0
+        la = align_loss(out, gid) if l_['lambda_align'] > 0 else lt * 0
         lu = expert_loss(out, bd, targets, only=student)
         loss = lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la
         if gain_l1 > 0:
             loss = loss + gain_l1 * model.gate.abs().mean()
         return loss, [lt.item(), la.item(), lu.item()]
     h, _ = fit(model, 'student' if teacher else 'train', [p for p in model.parameters() if p.requires_grad], t_['epochs'], student_loss,
-               student, loaders[:2], targets, cfg, dev, log, frozen=frozen)
+               ('seq',), loaders[:2], targets, cfg, dev, log, frozen=frozen)
     hist += h
-    if teacher:
+    if freeze_teachers:
         model.set_drop(None)
         assert all(torch.equal(a.cpu(), p.detach().cpu()) for a, p in zip(snapshot, frozen_params)), 'BUG: the frozen teacher changed during phase B'
         log('[teacher] verified: teacher weights identical after phase B (frozen)')
 
     torch.save(dict(model=model.state_dict(), cfg=cfg, targets=[t.state() for t in targets], features=fstates, domains=dv), os.path.join(out_dir, 'best.pt'))
-    res = evaluate_run(model, targets, loaders, student, dev, t_, out_dir)
+    res = evaluate_run(model, targets, loaders, ('seq',), dev, t_, out_dir)
     json.dump(dict(results=res, history=hist), open(os.path.join(out_dir, 'results.json'), 'w'), indent=1, default=float)
     return res
 

@@ -22,7 +22,12 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 DEMO = 'examples/demo_only_data'
 CSV = DEMO + '/demo_only_curated_mf.csv'
-SETS = ['train.epochs=1', 'train.warmup_epochs=1', 'train.n_boot=20', 'train.teacher_epochs=1']
+# Small encoders keep the smoke fast; production defaults in config.yaml are larger.
+SETS = ['train.epochs=1', 'train.warmup_epochs=1', 'train.n_boot=20', 'train.teacher_epochs=1',
+        'train.joint_epochs=1', 'train.grad_checkpoint=false', 'structure.domains=false',
+        'struct_encoder.dim=64', 'struct_encoder.layers=2', 'struct_encoder.heads=4',
+        'force_encoder.dim=64', 'force_encoder.layers=2', 'force_encoder.heads=4',
+        'train.teachers=[struct]']
 OUT = tempfile.mkdtemp(prefix='mp_smoke_')
 T3 = ['--targets', 'af_plddt', 'is_catalytic', 'go_terms']
 T2 = ['--targets', 'is_catalytic', 'go_terms']
@@ -156,11 +161,17 @@ def residual_head_init():
         loud = model(batch)
     assert torch.allclose(out['logits']['t'], out['expert']['seq']['t'], atol=1e-6), 'residual head must start at the sequence expert'
     assert torch.allclose(out['logits']['t'], seq_only['logits']['t'], atol=1e-6) and torch.allclose(loud['logits']['t'], out['logits']['t'], atol=1e-6)
-    model.gate.data[0, model.mods.index('struct')] = 1.0
+    model.gate.data[:, model.mods.index('struct')] = 1.0   # per-logit gains (binary: shape [1,M])
     with torch.no_grad():
         moved = model(batch)
     assert not torch.allclose(moved['logits']['t'], out['logits']['t']), 'a non-zero gain must change the prediction'
-    print('  ok  residual head: logits == sequence expert at initialisation; a gain > 0 moves them', flush=True)
+    # interaction MLP must not move residual logits (Chris residual = experts only)
+    with torch.no_grad():
+        for p in model.int_head.parameters():
+            torch.nn.init.normal_(p, std=1.0)
+        still = model(batch)
+    assert torch.allclose(still['logits']['t'], moved['logits']['t'], atol=1e-5), 'residual must ignore int_head'
+    print('  ok  residual head: logits == sequence expert at initialisation; a gain > 0 moves them; no int_head leak', flush=True)
 
 
 def checkpoint_equivalence():
@@ -190,11 +201,65 @@ def checkpoint_equivalence():
     print('  ok  grad_checkpoint: same loss and gradients as the plain pass', flush=True)
 
 
+def joint_align_all_pairs():
+    """align_loss includes every modality pair (including teacher–teacher); seq-in-teachers is never frozen."""
+    import torch
+    from multipeptide.losses import align_loss
+    from multipeptide.pipeline import teacher_modules, pick_teachers
+    from multipeptide.model import MultiPeptide
+    from multipeptide.targets import Target
+    B = 4
+    z = {k: torch.nn.functional.normalize(torch.randn(B, 8), dim=-1) for k in ('seq', 'struct', 'force')}
+    avail = {k: torch.ones(B, dtype=torch.bool) for k in z}
+    out = dict(z=z, avail=avail, scale=torch.tensor(10.0))
+    groups = torch.arange(B)
+    # Previously teacher–teacher pairs were skipped; both calls must now match and be > 0.
+    a = align_loss(out, groups, skip=('struct', 'force'))
+    b = align_loss(out, groups, skip=())
+    assert torch.isfinite(a) and a.item() > 0 and abs(a.item() - b.item()) < 1e-6, (a.item(), b.item())
+    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+    cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
+    cfg['struct_encoder'].update(dim=32, layers=1, heads=2)
+    cfg['force_encoder'] = dict(dim=32, layers=1, heads=2)
+    cfg['train']['teachers'] = ['seq', 'struct', 'force']
+    cfg['features'] = [dict(name='force', file_column='__force_file')]
+    fstates = [dict(name='force', kind='array', dim=3, has_pair=False, vec_dim=0)]
+    model = MultiPeptide(cfg, [Target('t', 'binary')], fstates=fstates)
+    teachers = pick_teachers(cfg, model)
+    assert teachers == ['seq', 'struct', 'force'], teachers
+    # Seq modules must remain trainable after a freeze of non-seq teachers
+    for p in (p for m in teacher_modules(model, 'struct') for p in m.parameters()):
+        p.requires_grad_(False)
+    assert all(p.requires_grad for p in teacher_modules(model, 'seq')[0].parameters()), 'seq must stay trainable'
+    print('  ok  joint align: all pairs contribute; seq teacher stays trainable', flush=True)
+
+
+def force_split_no_leak():
+    """force_all.csv group-aware split has no group spanning train/valid/test."""
+    path = os.path.join(ROOT, 'force_modality', 'out', 'force_all.csv')
+    if not os.path.exists(path):
+        print('  skip force_all.csv group-leak check (file not built yet)', flush=True)
+        return
+    from multipeptide.data import assign_groups
+    df = pd.read_csv(path, dtype=str).fillna('')
+    recs = [dict(seq=s, struct=None, user_group='') for s in df.sequence]
+    assign_groups(recs)
+    by = {}
+    for r, split in zip(recs, df.split):
+        by.setdefault(r['group'], set()).add(split)
+    leaked = {g: s for g, s in by.items() if len(s) > 1}
+    assert not leaked, leaked
+    assert len(df) >= 400, len(df)
+    print(f'  ok  force_all.csv: {len(df)} proteins, {len(by)} groups, no split leakage', flush=True)
+
+
 if __name__ == '__main__':
     print('offline checks')
     checkpoint_equivalence()
     force_alignment()
     residual_head_init()
+    joint_align_all_pairs()
+    force_split_no_leak()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
     print('  ok  inspect: an input feature column is removed from the targets')
@@ -206,8 +271,10 @@ if __name__ == '__main__':
     print('scenario A: sequence at inference (default configuration)')
     a, out = train('A_default', T3, stdin=subprocess.DEVNULL)               # no --mode, no terminal -> recommended per_target; structure on -> staged
     assert 'using the recommended per_target' in out and os.path.isdir(os.path.join(a, 'per_target')), out[-800:]
-    assert '[domain] InterPro guide on' in out, 'the demo table has an interpro column, so the domain guide must be on'
-    assert 'the projection head stays trainable' in out and 'teacher weights identical after phase B (frozen)' in out, 'teacher must freeze its encoder/expert and keep a trainable projection'
+    assert '[domain] InterPro guide off' in out or 'naive structure GNN' in out, 'structure.domains=false by default → naive GNN'
+    assert 'the projection head stays trainable' in out or 'frozen after joint phase' in out
+    assert 'teacher weights identical after phase B (frozen)' in out, 'teacher must freeze its encoder/expert and keep a trainable projection'
+    assert '[joint]' in out, 'Phase J joint alignment must run when joint_epochs>0'
     show('A  default: staged, --mode omitted -> per_target', a)
     predict('A  predict, default', a, CSV, False, 'sequence-only')
 
@@ -218,6 +285,12 @@ if __name__ == '__main__':
     show('B  joint, tabular + array features, group column', b)
     predict('B  predict, sequence only', b, ext, False, 'sequence-only')
     predict('B  predict, --structure on', b, ext, True, 'sequence + structure')
+
+    print('three-teacher joint (seq+struct; force skipped without --force-tsv)')
+    tj, out = train('A_three_teacher', T2, sets=['train.teachers=[seq,struct,force]', 'model.head=residual'], stdin=subprocess.DEVNULL)
+    assert 'skipping teachers not in this run: [\'force\']' in out or 'freeze=[\'struct\']' in out or "freeze=['struct']" in out, out[-1200:]
+    assert 'kept trainable (deploy path)' in out or 'teacher:seq' in out, out[-1200:]
+    show('A  teachers=[seq,struct,force] (force skipped; seq not frozen)', tj)
 
     print('residual head')
     rr, out = train('A_residual', T2, sets=['model.head=residual', 'loss.gain_l1=0.001'], stdin=subprocess.DEVNULL)

@@ -62,7 +62,7 @@ def detect(df, explicit):
         for c in df.columns:
             if c not in used and df[c].is_unique and (df[c].str.strip() != '').all() and not pd.to_numeric(df[c], errors='coerce').notna().all():
                 roles['id'] = c; used.add(c); notes.append(f"{'id':<15}= {c!r} (first column of unique text values)"); break
-    pick('structure_file', lambda s: s.str.lower().str.contains(r'\.(pdb|cif|ent|mmcif)(?:\.gz)?$').mean() > 0.5)
+    pick('structure_file', lambda s: s.str.lower().str.contains(r'\.(?:pdb|cif|ent|mmcif)(?:\.gz)?$', regex=True).mean() > 0.5)
     pick('pdb_id', lambda s: s[s.str.strip() != ''].str.match(r'^[0-9][A-Za-z0-9]{3}([.:_][A-Za-z0-9])?(;|$)').mean() > 0.8)
     pick('uniprot_id', lambda s: s[s.str.strip() != ''].map(lambda x: bool(UNIPROT.match(x.strip()))).mean() > 0.8)
     pick('chain_id', lambda s: s.str.strip().str.len().max() <= 2)

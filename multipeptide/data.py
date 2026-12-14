@@ -414,8 +414,10 @@ def inspect_csv(cfg, log=print):
     seqs = df[cols['sequence']].map(clean_seq)
     log(f"\n[table] {len(df)} rows, {len(df.columns)} columns; sequence length {seqs.str.len().min()}-{seqs.str.len().max()} "
         f"(median {int(seqs.str.len().median())}); {int((seqs.str.len() > d['max_len']).sum())} longer than max_len={d['max_len']}")
-    if cols['interpro']:
-        log(f"[domains] InterPro ids in column {cols['interpro']!r}: they guide the structure readout when structure is used")
+    if cols['interpro'] and cfg.get('structure', {}).get('domains', False):
+        log(f"[domains] InterPro ids in column {cols['interpro']!r}: they guide the structure readout (structure.domains=true)")
+    elif cols['interpro']:
+        log(f"[domains] InterPro column {cols['interpro']!r} present but ignored (structure.domains=false → naive GNN)")
     hints = [k for k in ('structure_file', 'pdb_id', 'uniprot_id') if cols[k]]
     log('[structures] hints given: ' + (', '.join(hints) if hints else 'none') +
         f" -> sources tried in order: {', '.join(Resolver(cfg, []).order)}")
