@@ -48,20 +48,24 @@ COMMON = [
 ]
 RESIDUAL = ['model.head=residual', 'loss.gain_l1=0.001']                       # sequence + gated-by-gain teachers
 CEILING = ['model.head=gated', 'train.teacher_dropout=0.0']                    # a teacher alone may own the prediction (upper bound of that modality)
-STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
+STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true', 'forces.modality=false']
 FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
+# Every variant is trained with the force table: `forces.require` then keeps exactly the proteins that have usable force arrays, so all arms
+# see the same training / validation proteins. Where force is not a modality (`forces.modality=false`) the table only chooses the proteins.
+# `structure.as_modality=false` loads the coordinates (needed to check force coverage) but builds no structure encoder.
+NO_FORCE = ['forces.modality=false']
 
-# name -> (structure flag of `mp.py train`, needs --force-tsv, what was trained, extra --set)
+# name -> (what was trained, extra --set); every variant is trained with --structure on and --force-tsv
 VARIANTS = {
-    'seq':              ('off', False, 'sequence', ['train.teachers=[]', 'structure.as_modality=false', 'model.head=residual']),
-    'res_struct':       ('on', False, 'sequence+structure', [*STRUCT, *RESIDUAL]),
-    'res_force':        ('on', True, 'sequence+force', [*FORCE, *RESIDUAL]),
-    'res_struct_force': ('on', True, 'sequence+structure+force', ['train.teachers=[struct,force]', 'structure.as_modality=true', *RESIDUAL]),
-    'struct_only':      ('on', False, 'structure_ceiling', [*STRUCT, *CEILING]),
-    'force_only':       ('on', True, 'force_ceiling', [*FORCE, *CEILING]),
-    'force_stiffness':  ('on', True, 'force_ceiling[stiffness]', [*FORCE, *CEILING, 'forces.groups=[stiffness]']),
-    'force_coupling':   ('on', True, 'force_ceiling[coupling]', [*FORCE, *CEILING, 'forces.groups=[coupling]']),
-    'force_chi':        ('on', True, 'force_ceiling[chi]', [*FORCE, *CEILING, 'forces.groups=[chi]']),
+    'seq':              ('sequence', ['train.teachers=[]', 'structure.as_modality=false', *NO_FORCE, 'model.head=residual']),
+    'res_struct':       ('sequence+structure', [*STRUCT, *RESIDUAL]),
+    'res_force':        ('sequence+force', [*FORCE, *RESIDUAL]),
+    'res_struct_force': ('sequence+structure+force', ['train.teachers=[struct,force]', 'structure.as_modality=true', *RESIDUAL]),
+    'struct_only':      ('structure_ceiling', [*STRUCT, *CEILING]),
+    'force_only':       ('force_ceiling', [*FORCE, *CEILING]),
+    'force_stiffness':  ('force_ceiling[stiffness]', [*FORCE, *CEILING, 'forces.groups=[stiffness]']),
+    'force_coupling':   ('force_ceiling[coupling]', [*FORCE, *CEILING, 'forces.groups=[coupling]']),
+    'force_chi':        ('force_ceiling[chi]', [*FORCE, *CEILING, 'forces.groups=[chi]']),
 }
 
 DEFAULT_VARIANTS = ','.join(VARIANTS)
@@ -90,7 +94,7 @@ def main():
     ap.add_argument('--skip-analyze', action='store_true')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
-    out, py = os.path.abspath(a.out), sys.executable
+    out, py, tsv = os.path.abspath(a.out), sys.executable, os.path.abspath(a.tsv)
     os.makedirs(out, exist_ok=True)
     sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={out}/cache', *COMMON, *a.set]
     common = ['--csv', os.path.abspath(a.table), '--targets', f'{TARGET}:multilabel', '--mode', 'per_target']
@@ -99,13 +103,11 @@ def main():
 
     for name in [v for v in a.variants.split(',') if v]:
         assert name in VARIANTS, f'unknown {name!r}; choose from {list(VARIANTS)}'
-        struct_flag, need_force, train_mods, extra = VARIANTS[name]
+        train_mods, extra = VARIANTS[name]
+        needs_force = 'forces.modality=false' not in extra            # force is one of this variant's modalities
         d = os.path.join(out, name)
         if not a.skip_train and not (os.path.isdir(d) and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
-            cmd = [py, 'mp.py', 'train', *common, '--structure', struct_flag, '--out', d, '--set', *sets, *extra]
-            if need_force:
-                cmd += ['--force-tsv', os.path.abspath(a.tsv)]
-            run(cmd, a.dry_run)
+            run([py, 'mp.py', 'train', *common, '--structure', 'on', '--force-tsv', tsv, '--out', d, '--set', *sets, *extra], a.dry_run)
 
         # Inference A: sequence only (deploy path). Always scored.
         lab_seq = score_label(name, train_mods, 'sequence')
@@ -125,11 +127,11 @@ def main():
         stem_full = os.path.join(out, f'pred_{name}_full')
         preds[lab_full] = f'{stem_full}_{TARGET}_probs.npz'
         if not os.path.exists(preds[lab_full]) and not a.dry_run:
-            pcmd = [py, 'mp.py', 'predict', '--run', d, '--csv', test_csv, '--structure', 'on',
-                    '--out', stem_full + '.csv', '--set', *sets, *extra]
-            if need_force:
-                pcmd += ['--force-tsv', os.path.abspath(a.tsv)]
-            run(pcmd, a.dry_run)
+            pcmd = [py, 'mp.py', 'predict', '--run', d, '--csv', test_csv, '--structure', 'on', '--out', stem_full + '.csv', '--set', *sets, *extra]
+            run(pcmd + (['--force-tsv', tsv] if needs_force else []), a.dry_run)
+
+    if not a.dry_run:
+        check_same_proteins(out, [v for v in a.variants.split(',') if v])
 
     cmd = [py, 'benchmark/score.py', '--table', os.path.join(out, 'table_used.csv'),
            '--min-count', str(a.min_count), '--out', os.path.join(out, 'scores')]
@@ -156,6 +158,22 @@ def main():
         ):
             if os.path.exists(src):
                 shutil.copy2(src, os.path.join(dest, name))
+
+
+def check_same_proteins(out, names):
+    """All variants must have been trained and validated on the same proteins, or their scores are not comparable."""
+    sets = {}
+    for n in names:
+        p = os.path.join(out, n, 'proteins.csv')
+        if os.path.exists(p):
+            df = pd.read_csv(p, dtype=str)
+            sets[n] = frozenset(zip(df.id, df.split))
+        else:
+            print(f'[study] WARNING: {p} missing (run trained before proteins.csv existed): protein sets not compared for {n}', flush=True)
+    if len({*sets.values()}) > 1:
+        sizes = {n: len(v) for n, v in sets.items()}
+        raise SystemExit(f'variants were trained on different protein sets {sizes}: scores are not comparable. Retrain with the same settings.')
+    print(f'[study] all {len(sets)} variants share the same {len(next(iter(sets.values()))) if sets else 0} proteins and splits', flush=True)
 
 
 def test_csv_for(a, out, dry):

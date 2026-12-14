@@ -6,7 +6,8 @@ two scenarios, plus a few cheap checks. Each model trains 1 epoch through the re
   scenario B  "sequence + structure at  the other flags together: one joint model, a tabular feature group, per-residue array features
               inference"                (X, pair, prior, vec), a user `group` column; prediction run both on the sequence alone and
                                         with structures looked up and used (--structure on)
-  plus        a pure sequence model (--structure off), the pLDDT filter on real AlphaFold / experimental files, and error handling"""
+  plus        a force-modality run on a synthetic force table (same proteins as its sequence-only control, deploy path without the table),
+              a pure sequence model (--structure off), the pLDDT filter on real AlphaFold / experimental files, and error handling"""
 import glob
 import json
 import os
@@ -95,6 +96,26 @@ def extended_csv():
     out = os.path.join(OUT, 'extended.csv')
     df.to_csv(out, index=False)
     return out
+
+
+def force_table():
+    """A synthetic force table for three quarters of the demo proteins (random values: it exercises the code path, not the physics)."""
+    from multipeptide.structure import AA3, load_chains
+    inv = {}
+    for k, v in AA3.items():
+        inv.setdefault(v, k)
+    df = pd.read_csv(os.path.join(ROOT, CSV))
+    rng = np.random.default_rng(0)
+    rows = ['system\tresname\tstiff_a_z\tcoupling_b_z\tchi1_stiffness_z']
+    for r in df.itertuples():
+        if r.Index % 4 == 3:
+            continue
+        for aa in load_chains(os.path.join(ROOT, DEMO, r.structure_file))[r.chain_id][0]:
+            a, b = rng.normal(size=2)
+            rows.append(f"{r.protein_id}\t{inv.get(aa, 'UNK')}\t{a:.3f}\t{b:.3f}\t{'nan' if rng.random() < 0.2 else f'{rng.normal():.3f}'}")
+    path = os.path.join(OUT, 'force_demo.tsv')
+    open(path, 'w').write('\n'.join(rows) + '\n')
+    return path
 
 
 def structure_confidence():
@@ -313,8 +334,28 @@ if __name__ == '__main__':
     show('A  default + model.head=residual (+ L1 on the gains)', rr)
     predict('A  predict, residual head', rr, CSV, False, 'sequence-only')
 
+    print('force modality (synthetic force table)')
+    tsv = force_table()
+    fargs = ['--targets', 'go_terms', '--structure', 'on', '--force-tsv', tsv]
+    fo, out = train('F_force', fargs, sets=['train.teachers=[force]', 'model.head=residual', 'structure.as_modality=false'], stdin=subprocess.DEVNULL)
+    assert '[forces]' in out and "freeze=['force']" in out and 'frozen after joint phase' in out, out[-1500:]
+    fs, _ = train('F_seq', fargs, sets=['train.teachers=[]', 'model.head=residual', 'structure.as_modality=false', 'forces.modality=false'], stdin=subprocess.DEVNULL)
+    pa, pb = (pd.read_csv(os.path.join(d, 'proteins.csv')) for d in (fo, fs))
+    assert pa.equals(pb) and 0 < len(pa) < len(pd.read_csv(os.path.join(ROOT, CSV))), 'force and sequence arms must train on the same proteins (only those with force data)'
+    show('F  sequence + force teacher (residual head)', fo)
+    os.rename(tsv, tsv + '.away')                                             # the deployed sequence path must not need the force table
+    try:
+        predict('F  predict, sequence only, no force table present', fo, CSV, False, 'sequence-only')
+    finally:
+        os.rename(tsv + '.away', tsv)
+    p = os.path.join(OUT, 'F_force_pred.csv')
+    r = mp('predict', '--run', fo, '--csv', CSV, '--out', p, '--structure', 'on', '--force-tsv', tsv)
+    assert r.returncode == 0 and '[forces]' in r.stdout, r.stdout[-800:] + r.stderr[-800:]
+    print('  ok  F  predict, sequence + structure + force arrays from --force-tsv', flush=True)
+
     print('pure sequence model')
     s, out = train('seq_only', [*T2, '--mode', 'joint', '--structure', 'off'])
     assert '[domain]' not in out, 'domains guide the structure readout, so they are ignored without structure'
+    assert '[joint]' not in out, 'a run without a teacher has no joint phase'
     show('--structure off (no structure lookup, no graph network)', s)
     print('ALL SMOKE CHECKS PASSED  (outputs in %s)' % OUT)

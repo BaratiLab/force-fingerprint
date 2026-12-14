@@ -41,7 +41,7 @@ Per modality, in order (`multipeptide/pipeline.py`, `train_model`):
 | Phase | What happens |
 |---|---|
 | A | Each listed teacher (`train.teachers`) is trained alone on its expert loss; early stopping on its own validation score. |
-| J | If `train.joint_epochs > 0` and `loss.lambda_align > 0`: all modalities train together with a pairwise contrastive loss; selection on the sequence-only path. |
+| J | Only when a non-sequence teacher is listed, `train.joint_epochs > 0` and `loss.lambda_align > 0`: all modalities train together with a pairwise contrastive loss; selection on the sequence-only path. |
 | freeze | Non-sequence teachers (encoder, norm, expert) are frozen; their projection heads stay trainable. |
 | B | Sequence side, gains and heads train on the task loss (+ expert and contrastive terms); teachers are hidden with probability `train.teacher_dropout`. Model selection always uses the sequence-only validation score. |
 
@@ -49,7 +49,7 @@ The study turns phase J and the contrastive term off in every variant (`joint_ep
 
 ## 5. Variants
 
-One protein set, one split, one scorer.
+One protein set, one split, one scorer. Every variant is trained with the force table, so `forces.require` keeps exactly the proteins that have a structure and enough force coverage, and all variants train and validate on the same proteins (variants where force is not a modality use the table only to choose them). Each run writes `proteins.csv` (id, split, group), and `run_study.py` stops if two variants differ. The test table contains every test protein; a sequence-only or structure-only prediction does not need force data.
 
 | Variant | Trained with | Head | Question |
 |---|---|---|---|
@@ -92,11 +92,12 @@ bash force_modality/run_study.sh          # PY=..., CSV=..., TSV=..., OUT=... ov
 | `runs/study/gains/` | residual gains per GO term |
 | `force_modality/out/` | copies of the main tables |
 
-Training is heavy (256-wide, 8-layer graph networks); run it on the GPU machine. Checks that run on a laptop: `python tests/smoke.py`.
+Training is heavy (256-wide, 8-layer graph networks); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
 
 ## 8. Known limits
 
 - **In-sample teacher logits.** In phase B the gains and the sequence expert are fitted on the same proteins the frozen teachers were trained on, so the teacher logits seen there are more confident than on new proteins. This can inflate the gains and can teach the sequence expert to lean on what the teacher already covers. Out-of-fold teacher logits would remove it; they are not implemented, and the effect has not been measured.
 - **What is selected.** Early stopping and model choice use only the sequence-only validation path; the path with modalities is never tuned on validation, so its rows are context, not a tuned result.
 - **Many gains, few proteins.** One gain per GO term and modality on a few hundred training proteins can overfit; `loss.gain_l1` is the only regulariser.
+- **Force normalisation is transductive.** The class-normalised `*_z` channels are produced upstream over all simulated proteins, so their statistics include validation and test proteins (no labels are involved). The model then standardises the channels again with training-split statistics only.
 - **Single split and seed.** Differences between rows should be read against the bootstrap intervals, not as exact gaps.

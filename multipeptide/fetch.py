@@ -64,7 +64,8 @@ class Resolver:
             if r is None:
                 return None
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            open(path, 'wb').write(r.content)
+            with open(path, 'wb') as f:
+                f.write(r.content)
         return path
 
     def _check(self, path, seq, chain=None):
@@ -164,7 +165,8 @@ class Resolver:
             if r is None:
                 return None, 'ESMFold returned nothing'
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            open(path, 'wb').write(r.content)
+            with open(path, 'wb') as f:
+                f.write(r.content)
         return self._accept(self._check(path, seq), 'esmfold', key)
 
     # ------------------------------------------------------------------ driver

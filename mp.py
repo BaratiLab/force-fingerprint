@@ -19,7 +19,7 @@ from multipeptide.features import parse_cli
 from multipeptide.pipeline import apply_overrides, get_plm, predict, run_training
 
 
-SEC_PER_ROW_EPOCH = {True: 0.024, False: 0.006}      # measured on Apple M5: sequence+structure / sequence only (see README)
+SEC_PER_ROW_EPOCH = {True: 0.024, False: 0.006}      # rough, measured on Apple M5 with the small structure network of the first version (README section 10); the current defaults take several times longer
 
 
 def choose_mode(cfg):
@@ -99,7 +99,7 @@ def main():
         run_training(cfg)
     else:
         assert a.run, '--run <trained run dir> is required for predict'
-        predict(a.run, a.csv, a.out or 'predictions.csv', a.structure or 'off', a.set)
+        predict(a.run, a.csv, a.out or 'predictions.csv', a.structure or 'off', a.set + ([f'forces.tsv={a.force_tsv}'] if a.force_tsv else []))
 
 if __name__ == '__main__':
     try:

@@ -77,7 +77,7 @@ loss:                         # L = L_task + lambda_align * L_align
 train:
   teachers: [struct]         # which non-seq modalities get expert warmup then freeze. Typical: [struct] | [force] | [struct,force]. seq may be listed but is never frozen
   teacher_epochs: 30         # max epochs of each teacher's own phase (early stopping on its own validation score)
-  joint_epochs: 30           # Phase J: all modalities co-adapt with full pairwise InfoNCE before freezing teachers
+  joint_epochs: 30           # Phase J (only when a non-seq teacher is listed): all modalities co-adapt with full pairwise InfoNCE before the teachers are frozen
   teacher_dropout: 0.5       # chance a teacher is hidden from the prediction head, so the teacher-free path that is deployed is trained too
   epochs: 100
   batch_size: 32

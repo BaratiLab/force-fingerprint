@@ -82,7 +82,7 @@ def resolve_structures(df, cols, cfg, log=print):
     for i, r in df.iterrows():
         seq = clean_seq(r[cols['sequence']])
         row = {k: get(r, k) for k in ('structure_file', 'pdb_id', 'chain_id', 'uniprot_id')}
-        key = hashlib.md5('|'.join(['v2', seq, *row.values(), *resolver.order, str(s.get('min_plddt'))]).encode()).hexdigest()
+        key = hashlib.md5('|'.join(['v3', seq, *row.values(), *resolver.order, str(s.get('min_plddt')), str(s.get('min_coverage'))]).encode()).hexdigest()
         if key not in cache:
             hit, notes = resolver.resolve(row, seq, key)
             cache[key] = dict(hit=hit, notes=notes)

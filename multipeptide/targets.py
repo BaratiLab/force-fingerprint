@@ -1,5 +1,7 @@
 """Target columns of any type -> encoding, masked losses, metrics.
 kinds: regression | binary | multiclass | multilabel (delimited set of labels per cell)."""
+from collections import Counter
+
 import numpy as np
 import pandas as pd
 import torch
@@ -29,7 +31,7 @@ def infer_kind(series, delimiter, max_classes):
             return 'binary'
         if all(float(x).is_integer() for x in u) and len(u) <= min(10, max_classes) and len(u) > 2:
             return 'multiclass'
-        return 'regression' if len(u) > 1 else 'regression'
+        return 'regression'
     if low <= (_TRUE | _FALSE):
         return 'binary'
     if s.str.contains(delimiter, regex=False).any():
@@ -59,9 +61,9 @@ class Target:
             v = pd.to_numeric(s[train_mask], errors='coerce').dropna().values.astype(float)
             self.mean, self.std = float(v.mean()), float(v.std() + 1e-8)
         elif self.kind == 'multiclass':
-            self.classes = sorted(s.dropna().unique().tolist())
+            self.classes = sorted(s[train_mask].dropna().unique().tolist())          # the label vocabulary comes from the training split only
+            assert self.classes, f'{self.name}: no labelled training rows'
         elif self.kind == 'multilabel':
-            from collections import Counter
             c = Counter(t for x in s[train_mask].dropna() for t in {y.strip() for y in x.split(delimiter) if y.strip()})
             self.classes = sorted(t for t, n in c.items() if n >= min_count)
             assert self.classes, f'{self.name}: no label occurs >= {min_count} times in the training split'

@@ -302,7 +302,7 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     """Three-phase multi-teacher training when train.teachers is set:
 
       A) expert warmup per listed teacher modality (seq included when listed);
-      J) joint alignment: all modalities co-adapt with full pairwise InfoNCE;
+      J) joint alignment (only with a non-seq teacher): all modalities co-adapt with full pairwise InfoNCE;
       freeze) struct/force (never seq) encoder/norm/expert locked; their projection heads stay trainable;
       B) deploy-path training: task + full pairwise align + student experts; model selection on seq-only.
 
@@ -334,10 +334,11 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     for tk in teacher:
         hist += fit_teacher(model, tk, loaders[:2], targets, cfg, dev, log, freeze=False)
 
-    # ---- phase J: joint pairwise alignment into one embedding space (all still trainable)
-    hist += fit_joint(model, loaders[:2], targets, cfg, dev, log)
+    # ---- phase J: joint pairwise alignment into one embedding space (all still trainable); only meaningful with a teacher to freeze afterwards
+    if freeze_teachers:
+        hist += fit_joint(model, loaders[:2], targets, cfg, dev, log)
 
-    # ---- freeze non-seq teachers after joint align (projection heads stay trainable)
+    # ---- freeze the non-seq teachers (their projection heads stay trainable)
     frozen, frozen_params, snapshot = [], [], []
     for k in freeze_teachers:
         mods = teacher_modules(model, k)
@@ -387,6 +388,8 @@ def run_training(cfg, log=print):
     out = cfg['train']['out_dir']
     os.makedirs(out, exist_ok=True)
     yaml.safe_dump(cfg, open(os.path.join(out, 'config.yaml'), 'w'))
+    pd.DataFrame(dict(id=[r['id'] for r in recs], split=[r['split'] for r in recs], group=[r['group'] for r in recs])
+                 ).to_csv(os.path.join(out, 'proteins.csv'), index=False)          # which proteins each split holds (provenance; compared across study variants)
     rows = []
     groups = [(None, targets)] if cfg['mode'] == 'joint' else [(t.name, [t]) for t in targets]
     for name, ts in groups:
@@ -430,6 +433,8 @@ def predict(run_dir, csv, out_csv, structure='off', sets=(), log=print):
     cfg['data']['csv'] = csv
     cfg['structure']['generate'] = structure == 'generate'
     seq_only = structure == 'off' or not members[0][0].use_struct
+    if seq_only or not any(f['name'] == 'force' for f in ck0['features']):
+        cfg.setdefault('forces', {})['tsv'] = None        # the force table is only needed to build force inputs: the deployed sequence path never reads it
     recs, _, _ = build_records(cfg, log, with_targets=False, feature_state=ck0['features'], lookup_structures=not seq_only)
     for r in recs:
         r['split'] = 'test'

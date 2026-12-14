@@ -1,6 +1,6 @@
 # Benchmark: sequence model, sequence+structure model and DPFunc
 
-This is stage 1 of the project: show on DPFunc's own benchmark that a protein language model (with or without a structure teacher) is competitive with DPFunc. If it is, the same pipeline is run on the UIUC force fingerprints in place of the DPFunc data (stage 2, not run yet).
+This benchmark checks, on DPFunc's own data, how a protein language model (with or without a structure teacher) compares with DPFunc. The same pipeline is then applied to MD force fingerprints in `force_modality/` (see `docs/ARCHITECTURE.md`).
 
 Molecular-function (MF) prediction on three tables that are built on the `data` branch
 (`build_benchmark_tables.py`). Every method is trained on the same training proteins, tested on the same test
@@ -85,6 +85,8 @@ terms (macro), and a 95% bootstrap interval of Fmax over test proteins. Differen
 Published DPFunc numbers (Wang et al., Nat. Commun. 2025) come from other test sets and are not comparable with these scores.
 
 ## Results (`reduced_resplit`)
+
+> Produced with the configuration of the first version (gated head, 128-wide 4-layer structure network, InterPro guide on, no joint phase). The defaults have since changed (residual head, 256-wide 8-layer teachers, no InterPro guide, a joint phase), so rerunning `run.py` with the current `config.yaml` gives different numbers; use `--set` to restore the old settings when reproducing this table.
 
 Evaluated on the 635 curated monomer benchmark (`benchmark_tables/reduced_resplit.csv`: 497 train / 69 valid / 69 test) across 106 Molecular Function GO terms (see `benchmark/results/`):
 

@@ -97,6 +97,7 @@ It lives in `examples/demo_only_data/` (157 real proteins with real structures, 
 | `--targets` | column names, optionally `name:kind` | Choose targets or force a type: `regression`, `binary`, `multiclass`, `multilabel` (labels separated by `;`) |
 | `--columns` | `id=… sequence=… split=…` | Say which column is what when detection guesses wrong |
 | `--features`, `--feature-files` | see section 5 | Extra input columns / files |
+| `--force-tsv` | path | MD force fingerprints as a per-residue modality `force` (train; at predict it is needed only to feed force inputs). Choose its role with `--set train.teachers=[force]` |
 | `--out`, `--run` | paths | Training output folder; trained run to predict with |
 | `--set` | `section.key=value` … | Any other setting in `config.yaml`, e.g. `--set train.epochs=30 structure.min_plddt=80`. Mistyped keys are rejected |
 
@@ -203,10 +204,10 @@ One-off preparation: embeddings ~0.1 s per sequence; first structure lookup 0.1-
 
 ## 12. What is tested, and the limits
 
-* `python tests/smoke.py` (a few minutes, real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus a pure sequence model:
+* `python tests/smoke.py` (about 6 minutes, real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus extra runs for the residual head, the force modality and a pure sequence model:
   **A, sequence at inference** = the default configuration (naive structure network, no InterPro guide; teacher/student training, one model per target, sequence-only prediction), and
   **B, sequence + structure at inference** = one joint model with a tabular feature group, per-residue array features (all keys, on real values, some proteins without a file) and a user `group` column, predicted on the sequence alone and with `--structure on`.
-  It also checks the pLDDT filter on real AlphaFold and experimental files, input features leaving the target list, and the loud failure on a mistyped setting. It passes.
+  It also checks the pLDDT filter on real AlphaFold and experimental files, input features leaving the target list, the loud failure on a mistyped setting, the residual head (starts at the sequence model; no leak from the sequence expert into other paths), teacher checks, and a force-modality run on a synthetic force table (same proteins as its sequence-only control; the deployed sequence path predicts without the table). It passes. Real force results are not part of the tests.
 * Structure lookup was tested against the live services: a local file, an RCSB download by `pdb_id` (1UBQ), AlphaFold DB by `uniprot_id` (P62987), the RCSB sequence search, and ESMFold.
 * Small datasets (hundreds of proteins) overfit easily. Splits group by shared PDB entry and 4-mer similarity (roughly >50-60% identity); remote homologs are not caught - supply a `group` column from MMseqs2 for a strict split.
 * Not modelled: free-text columns, sequences longer than `data.max_len`, non-standard residues (mapped to X). Not verified: Linux/Windows, CUDA, CPU, Python versions other than 3.9.
