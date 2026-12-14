@@ -1,27 +1,27 @@
-"""Score each modality alone from study checkpoints (ceiling table).
+"""Score every trained variant on every input it can be given at inference (one scoring table).
 
-For every trained run under --runs, dump inference paths and score them:
-
-  infer: sequence
-  infer: structure   (if that run has a structure encoder)
-  infer: force       (if that run has force)
-  infer: all train modalities
+For each run under --runs and every non-empty subset of the modalities that run was trained with, the model is run with exactly those
+inputs, e.g. for a sequence + structure + force model:
+  sequence | structure | force | sequence+structure | sequence+force | structure+force | sequence+structure+force
+A modality that is not given is not run and has weight 0 in the prediction. A structure-only or force-only row is the frozen teacher
+scored alone (the model it was trained as); the sequence row is the deployed model. All rows are scored on the same test proteins with
+benchmark/score.py (the DPFunc-style protein-centric Fmax and AUPR).
 
   python force_modality/analyze_modalities.py \
       --tsv normalized-features.tsv \
       --runs runs/study \
-      --out runs/study/modality_analysis
+      --out runs/study/inference
 """
 from __future__ import annotations
 
 import argparse
 import functools
+import itertools
 import os
 import subprocess
 import sys
 
 import numpy as np
-import pandas as pd
 from torch.utils.data import DataLoader
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -32,6 +32,7 @@ from multipeptide.pipeline import apply_overrides, device, forward_all, get_plm,
 from run_study import DEFAULT_VARIANTS  # noqa: E402  (the variant list lives in one place)
 
 TARGET = 'go_terms'
+NAMES = {'seq': 'sequence', 'struct': 'structure'}
 
 
 def dump_probs(acc, targets, path):
@@ -67,22 +68,14 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
                     collate_fn=functools.partial(collate, targets=targets, fstates=ck['features']))
 
     outs = {}
-    paths = {'sequence': ('seq',)}
-    if 'struct' in model.mods:
-        paths['structure'] = ('struct',)
-    if 'force' in model.mods:
-        paths['force'] = ('force',)
-    if len(model.mods) > 1:
-        paths['all_train_modalities'] = None  # full forward
-
-    for infer, use in paths.items():
-        stem = os.path.join(out_dir, f'{name}__infer_{infer}')
-        npz = f'{stem}_{TARGET}_probs.npz'
-        if not os.path.exists(npz):
-            acc = forward_all(model, ld, targets, dev, use=use)
-            dump_probs(acc, targets, npz)
-            print(f'[analyze] {name}: infer={infer} -> {npz}', flush=True)
-        outs[f'{name}  [infer: {infer}]'] = npz
+    for k in range(1, len(model.mods) + 1):
+        for use in itertools.combinations(model.mods, k):
+            infer = '+'.join(NAMES.get(m, m) for m in use)
+            npz = os.path.join(out_dir, f'{name}__infer_{infer}_{TARGET}_probs.npz')
+            if not os.path.exists(npz):
+                dump_probs(forward_all(model, ld, targets, dev, use=use), targets, npz)
+                print(f'[analyze] {name}: infer={infer} -> {npz}', flush=True)
+            outs[f'{name}  [infer: {infer}]'] = npz
     return outs
 
 
@@ -90,7 +83,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--tsv', default='normalized-features.tsv')
     ap.add_argument('--runs', default='runs/study')
-    ap.add_argument('--out', default='runs/study/modality_analysis')
+    ap.add_argument('--out', default='runs/study/inference')
     ap.add_argument('--min-count', type=int, default=10)
     ap.add_argument('--cache-dir', default='cache')
     ap.add_argument('--variants', default=DEFAULT_VARIANTS)
@@ -117,11 +110,6 @@ def main():
     print('$', ' '.join(cmd), flush=True)
     if not a.dry_run:
         subprocess.run(cmd, cwd=ROOT, check=True)
-        # Compact modality-ceiling summary
-        sc = pd.read_csv(os.path.join(out, 'scores.csv'))
-        ceil = sc[sc.method.str.contains(r'infer: (sequence|structure|force)\]', regex=True)]
-        print('\n=== modality ceilings (from study checkpoints) ===')
-        print(ceil[['method', 'n_proteins', 'n_terms', 'fmax', 'aupr_micro']].to_string(index=False))
 
 
 if __name__ == '__main__':

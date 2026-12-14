@@ -10,4 +10,4 @@ OUT="${OUT:-runs/study}"
 mkdir -p "$OUT"
 export PYTHONUNBUFFERED=1
 $PY force_modality/run_study.py --table "$CSV" --tsv "$TSV" --out "$OUT" 2>&1 | tee "$OUT/study.log"
-cat "$OUT/scores.md"
+cat "$OUT/inference/scores.md"

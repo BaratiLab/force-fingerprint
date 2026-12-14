@@ -24,7 +24,8 @@ force     the same graph + per-residue force channels -> graph network   (modali
 ```
 
 `structure.as_modality=false` still loads coordinates, because the force array needs a residue graph, but creates no structure encoder or expert. That is how "sequence + force" runs without a structure teacher.
-Study sizes: structure and force networks 256 wide, 8 layers; the sequence adapter is smaller; ESM-2 stays frozen.
+
+Sizes (all in `config.yaml`, the single place to change them): structure and force graph networks 256 wide, 8 layers, 8 heads, 24 neighbours within 10 A; sequence adapter 256 wide, 2 layers on top of the frozen 35M ESM-2. With about 400 training proteins a wider or deeper graph network is more likely to overfit than to help, and no result here argues for one, so the sizes were not raised further; `--set struct_encoder.dim=384 struct_encoder.layers=12` (and the same for `force_encoder`) tries it.
 
 ## 3. Prediction head
 
@@ -35,7 +36,9 @@ Residual head (the default; used by every `res_*` variant):
 `E_seq` and `E_m` are each modality's own expert head, and `g` is one gain per GO term and modality, initialised at 0 and penalised by `loss.gain_l1`. At initialisation the model is exactly the sequence model.
 There is no interaction network on this path. A modality that is not used (hidden, absent or outside `use`) has weight 0, so a structure-only or force-only path contains no sequence logits; a path without sequence gives each modality weight 1.
 
-Gated head (`model.head=gated`): softmax weights over the experts plus a zero-initialised interaction network. The study uses it only for the modality ceilings (`struct_only`, `force_only`, `force_*`), where a modality alone may own the prediction.
+Gated head (`model.head=gated`): softmax weights over the experts plus a zero-initialised interaction network. It is the alternative head of the general tool; the force study does not use it.
+
+Which inputs reach the prediction is decided at inference, per call: `use` lists the modalities that are run and given weight. For a model trained on sequence + structure + force, `use=(seq,)` is the deployed model, `use=(struct,)` is the structure teacher alone, `use=(seq, struct)` adds only structure, and so on for every subset.
 
 ## 4. Training
 
@@ -50,29 +53,33 @@ Per modality, in order (`multipeptide/pipeline.py`, `train_model`):
 
 The study turns phase J and the contrastive term off in every variant (`joint_epochs=0`, `lambda_align=0`), so a teacher influences the sequence path only through the task loss and the gains. The default `config.yaml` keeps them on.
 
-## 5. Variants
+## 5. Models
 
-One protein set, one split, one scorer. Every variant trains, validates and tests on all proteins of the table, with the same split. Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split. A sequence-only or structure-only prediction does not need force data.
+One protein set, one split, one scorer. Every variant trains, validates and tests on all proteins of the table, with the same split. Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split.
 
-| Variant | Trained with | Head | Question |
-|---|---|---|---|
-| `seq` | sequence | residual | baseline |
-| `res_struct` | sequence + structure | residual | does structure help? |
-| `res_force` | sequence + force | residual | does force help? |
-| `res_struct_force` | sequence + structure + force | residual | both together |
-| `struct_only`, `force_only` | that modality | gated | how much signal does it carry alone? |
-| `force_stiffness`, `force_coupling`, `force_chi` | one force channel group | gated | which channels carry signal? |
+| Variant | Trained on | What it gives |
+|---|---|---|
+| `seq` | sequence only | the sequence-only model (the baseline) |
+| `res_struct` | sequence + structure | sequence + structure; its frozen structure teacher is the structure-only model |
+| `res_force` | sequence + force | sequence + force; its frozen force teacher is the force-only model |
+| `res_struct_force` | sequence + structure + force | the full model, and again both teachers alone |
+| `res_force_stiffness`, `res_force_coupling`, `res_force_chi` | sequence + one force channel group | which force channels carry signal |
 
-## 6. Evaluation
+There is no separate structure-only or force-only training run. A teacher is trained alone on the targets (phase A), early-stopped on its own validation score and then frozen; scored alone it is exactly that model, and phase B cannot change it.
 
-Each multimodal checkpoint is scored twice on the same test proteins and GO vocabulary:
+## 6. Evaluation: what is given at inference
 
-| Row name | Meaning |
+Every variant is scored on every subset of the modalities it was trained with, on the same test proteins and the same GO vocabulary:
+
+| Model | Inputs scored |
 |---|---|
-| `res_force  [train: sequence+force \| infer: sequence]` | trained with force, given only the sequence at test time (the deployed path) |
-| `res_force  [train: sequence+force \| infer: sequence+force]` | the same checkpoint, given sequence and force |
+| `seq` | sequence |
+| `res_struct` | sequence, structure, sequence+structure |
+| `res_force` | sequence, force, sequence+force |
+| `res_struct_force` | sequence, structure, force, sequence+structure, sequence+force, structure+force, sequence+structure+force |
 
-That separates "did multimodal training improve the sequence-only product" from "does the modality help when it is available". `force_modality/analyze_modalities.py` additionally scores each modality alone (structure-only, force-only forward passes), and `force_modality/export_gains.py` writes the learned gain of every GO term.
+Row names read `res_force  [infer: sequence+force]`. This separates three questions: how good each modality is on its own (structure, force), whether training with a teacher improved the deployed sequence-only model (the `sequence` row of a `res_*` variant against `seq`), and whether a modality helps when it is available at inference (`sequence+force` against `sequence`).
+The sequence-only row is the deployed path (`mp.py predict` without `--structure on` computes the same thing without reading structures or the force table). `force_modality/export_gains.py` writes the learned gain of every GO term.
 Metrics: Fmax, micro/macro AUPR and bootstrap intervals (`benchmark/score.py`).
 
 ## 7. Run it
@@ -90,12 +97,11 @@ bash force_modality/run_study.sh          # PY=..., CSV=..., TSV=..., OUT=... ov
 
 | Output | Content |
 |---|---|
-| `runs/study/scores.md`, `scores.csv` | Fmax / AUPR of every row above |
-| `runs/study/modality_analysis/` | each modality alone |
+| `runs/study/inference/scores.md`, `scores.csv` | Fmax / AUPR of every row above |
 | `runs/study/gains/` | residual gains per GO term |
 | `force_modality/out/` | copies of the main tables |
 
-Training is heavy (256-wide, 8-layer graph networks); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
+Training is heavy (256-wide, 8-layer graph networks, seven variants); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
 
 ## 8. Known limits
 

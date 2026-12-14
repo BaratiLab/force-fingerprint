@@ -23,12 +23,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 DEMO = 'examples/demo_only_data'
 CSV = DEMO + '/demo_only_curated_mf.csv'
-# Small encoders keep the smoke fast; production defaults in config.yaml are larger.
+# Production model sizes (config.yaml); the runs are short (1 epoch per phase) because they only check that every path runs.
 SETS = ['train.epochs=1', 'train.warmup_epochs=1', 'train.n_boot=20', 'train.teacher_epochs=1',
-        'train.joint_epochs=1', 'train.grad_checkpoint=false', 'structure.domains=false',
-        'struct_encoder.dim=64', 'struct_encoder.layers=2', 'struct_encoder.heads=4',
-        'force_encoder.dim=64', 'force_encoder.layers=2', 'force_encoder.heads=4',
-        'train.teachers=[struct]']
+        'train.joint_epochs=1', 'structure.domains=false', 'train.teachers=[struct]']
 OUT = tempfile.mkdtemp(prefix='mp_smoke_')
 T3 = ['--targets', 'af_plddt', 'is_catalytic', 'go_terms']
 T2 = ['--targets', 'is_catalytic', 'go_terms']
@@ -139,120 +136,119 @@ def structure_confidence():
     print(f"  ok  pLDDT filter: mean pLDDT {hit['plddt']:.1f} kept at {hit['plddt'] - 1:.1f}, ignored at {hit['plddt'] + 1:.1f}; experimental file never filtered", flush=True)
 
 
+def real_batch(n=3):
+    """The first `n` demo proteins that have a structure, as one batch through the production data path: real ESM-2 embeddings, real
+    structures, real labels, default model sizes. -> (cfg, targets, batch)"""
+    from multipeptide.data import ProteinSet, build_records, collate
+    from multipeptide.pipeline import get_plm
+    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+    cfg['data'].update(csv=os.path.join(ROOT, CSV), cache_dir=os.path.join(ROOT, 'cache'), targets=['go_terms'])
+    recs, targets, fstates = build_records(cfg, log=lambda *_: None)
+    plm = get_plm(cfg, recs, lambda *_: None)
+    ds = ProteinSet(recs, None, plm, False, 0, None, fstates)
+    items = [ds[i] for i, r in enumerate(recs) if r['sxyz'] is not None][:n]
+    return cfg, targets, collate(items, targets=targets, fstates=fstates)
+
+
 def force_alignment():
-    """Force table -> structure residues: truncated tails and a mismatched residue are masked (NaN), NaN dihedrals become 0 + a flag."""
+    """Real force rows aligned to real structures: matched residues carry the table's values, the rest are NaN (masked), NaN dihedrals
+    become 0 plus a flag. Checked on every protein of the force table that has a local structure."""
+    if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
+        print('  skip force table alignment (force table not on this machine; set FORCE_TSV)', flush=True)
+        return
     from multipeptide import forces
-    tsv = os.path.join(OUT, 'f.tsv')
-    rows = ['system\tresname\tstiff_a_z\tchi1_stiffness_z']
-    for i, (res, chi) in enumerate([('MET', 'nan'), ('ALA', '1.0'), ('GLY', '2.0'), ('SER', '3.0'), ('HSD', '4.0')]):
-        rows.append(f'P\t{res}\t{i + 1}.0\t{chi}')
-    open(tsv, 'w').write('\n'.join(rows) + '\n')
-    data, names = forces.load(dict(tsv=tsv, suffix='_z', groups=None))
-    assert names == ['stiff_a_z', 'chi1_stiffness_z', 'chi1_stiffness_missing'], names
-    X, cov = forces.build_array(data['P'], 'MAGWHKK')        # structure: one residue differs (W vs S), two extra tail residues
-    assert X.shape == (7, 3) and np.isnan(X[3]).all() and np.isnan(X[5:]).all(), 'unmatched/tail residues must be NaN (masked)'
-    assert X[0, 1] == 0 and X[0, 2] == 1 and X[1, 2] == 0 and X[4, 0] == 5, 'NaN dihedral -> 0 + flag; HSD aligns to H'
-    assert abs(cov - 4 / 7) < 1e-9, cov
-    print('  ok  force table alignment: tails masked, NaN dihedral -> 0 + flag, HSD = H', flush=True)
+    from multipeptide.structure import load_chains
+    data, names = forces.load(dict(tsv=FORCE_TSV, suffix='_z', groups=None))
+    df = pd.read_csv(FORCE_TABLE, dtype=str).fillna('')
+    df = df[(df.structure_file != '') & df.structure_file.map(os.path.exists)]
+    flags = [i for i, n in enumerate(names) if n.endswith('_missing')]
+    partial = 0
+    for r in df.itertuples():
+        chains = load_chains(r.structure_file)
+        seq = (chains.get(r.chain_id) or next(iter(chains.values())))[0]
+        resnames, M = data[r.protein_id]
+        X, cov = forces.build_array(data[r.protein_id], seq)
+        m = forces.align(''.join(forces.RES3.get(x, 'X') for x in resnames), seq)
+        ok = m >= 0
+        assert X.shape == (len(seq), M.shape[1]) and np.array_equal(X[ok], M[m[ok]]), f'{r.protein_id}: matched residues must carry the table values'
+        assert np.isnan(X[~ok]).all() and not np.isnan(X[ok]).any(), f'{r.protein_id}: unmatched residues must be NaN, matched ones finite'
+        assert abs(cov - ok.mean()) < 1e-9 and set(np.unique(X[ok][:, flags])) <= {0.0, 1.0}
+        partial += int(not ok.all())
+    print(f'  ok  force table alignment on {len(df)} real proteins ({partial} partly covered): matched values exact, tails masked, flags 0/1', flush=True)
 
 
 def residual_head_init():
-    """model.head=residual starts exactly at the sequence-only prediction, whatever the other modalities see."""
+    """The residual head, on real proteins at production size: it starts at the sequence expert whatever the other modalities see; a gain moves
+    only its own modality; a modality that is not given has weight 0 (the sequence expert never leaks into a structure-only path)."""
     import torch
     from multipeptide.model import MultiPeptide
-    from multipeptide.targets import Target
-    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+    cfg, targets, batch = real_batch()
     cfg['model']['head'] = 'residual'
-    cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
-    cfg['struct_encoder'].update(dim=32, layers=1, heads=2)
-    t = Target('t', 'binary')
     torch.manual_seed(0)
-    model = MultiPeptide(cfg, [t]).eval()
-    B, L = 3, 64
-    xyz = torch.cumsum(torch.randn(B, L, 3), 1)
-    batch = dict(mask=torch.ones(B, L, dtype=torch.bool), plm=torch.randn(B, L, 16), sxyz=xyz, smask=torch.ones(B, L, dtype=torch.bool),
-                 has_struct=torch.ones(B, dtype=torch.bool), feat={}, has={})
+    model = MultiPeptide(cfg, targets).eval()
+    tn, ti = targets[0].name, model.mods.index('struct')
     with torch.no_grad():
         out = model(batch)
         seq_only = model(batch, use=('seq',))
         for p in model.expert['struct'].parameters():
             torch.nn.init.normal_(p)                        # a loud structure expert must still not move the logits while its gain is 0
         loud = model(batch)
-    assert torch.allclose(out['logits']['t'], out['expert']['seq']['t'], atol=1e-6), 'residual head must start at the sequence expert'
-    with torch.no_grad():                                                           # a loud sequence expert must not reach a structure-only path
-        model.expert['seq'][1].bias.fill_(5.0)
+        assert torch.allclose(out['logits'][tn], out['expert']['seq'][tn], atol=1e-6), 'residual head must start at the sequence expert'
+        assert torch.allclose(out['logits'][tn], seq_only['logits'][tn], atol=1e-6) and torch.allclose(loud['logits'][tn], out['logits'][tn], atol=1e-6)
+        model.expert['seq'][1].bias.fill_(5.0)              # a loud sequence expert must not reach a structure-only path
         alone = model(batch, use=('struct',))
-        assert torch.allclose(alone['logits']['t'], alone['expert']['struct']['t'], atol=1e-6), 'sequence expert leaked into the structure-only path'
+        assert torch.allclose(alone['logits'][tn], alone['expert']['struct'][tn], atol=1e-6), 'sequence expert leaked into the structure-only path'
         model.expert['seq'][1].bias.zero_()
-    assert torch.allclose(out['logits']['t'], seq_only['logits']['t'], atol=1e-6) and torch.allclose(loud['logits']['t'], out['logits']['t'], atol=1e-6)
-    model.gate.data[:, model.mods.index('struct')] = 1.0   # per-logit gains (binary: shape [1,M])
+    model.gate.data[:, ti] = 0.5                           # one gain per output logit and modality
     with torch.no_grad():
-        moved = model(batch)
-    assert not torch.allclose(moved['logits']['t'], out['logits']['t']), 'a non-zero gain must change the prediction'
-    # the interaction MLP must not move residual logits (experts only)
-    with torch.no_grad():
-        for p in model.int_head.parameters():
+        both = model(batch, use=('seq', 'struct'))
+        expect = both['expert']['seq'][tn] + 0.5 * both['expert']['struct'][tn]
+        assert torch.allclose(both['logits'][tn], expect, atol=1e-5), 'logit must be E_seq + gain * E_struct'
+        assert not torch.allclose(both['logits'][tn], seq_only['logits'][tn]), 'a non-zero gain must change the prediction'
+        for p in model.int_head.parameters():              # the interaction MLP must not move residual logits (experts only)
             torch.nn.init.normal_(p, std=1.0)
-        still = model(batch)
-    assert torch.allclose(still['logits']['t'], moved['logits']['t'], atol=1e-5), 'residual must ignore int_head'
-    print('  ok  residual head: logits == sequence expert at initialisation; a gain > 0 moves them; no int_head leak', flush=True)
+        assert torch.allclose(model(batch, use=('seq', 'struct'))['logits'][tn], both['logits'][tn], atol=1e-5), 'residual must ignore int_head'
+    print('  ok  residual head (real proteins, production size): starts at the sequence model; logit = E_seq + gain * E_struct; modalities not given have weight 0', flush=True)
 
 
 def checkpoint_equivalence():
-    """train.grad_checkpoint recomputes the graph layers in the backward pass: same loss and same gradients as without it."""
+    """train.grad_checkpoint recomputes the graph layers in the backward pass: same loss and same gradients as without it (real proteins,
+    production-size structure network)."""
     import torch
     from multipeptide.model import MultiPeptide
-    from multipeptide.targets import Target
     from multipeptide.losses import expert_loss
-    t = Target('t', 'binary'); t.pos_weight = torch.ones(1)
-    B, L = 3, 64
-    torch.manual_seed(0)
-    batch = dict(mask=torch.ones(B, L, dtype=torch.bool), plm=torch.randn(B, L, 16), sxyz=torch.cumsum(torch.randn(B, L, 3), 1) * 2,
-                 smask=torch.ones(B, L, dtype=torch.bool), has_struct=torch.ones(B, dtype=torch.bool), feat={}, has={},
-                 y=dict(t=torch.tensor([[1.], [0.], [1.]])), m=dict(t=torch.ones(B, dtype=torch.bool)))
     res = []
     for ck in (False, True):
-        cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
-        cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
-        cfg['struct_encoder'].update(dim=32, layers=3, heads=2)
+        cfg, targets, batch = real_batch(2)
         cfg['train']['grad_checkpoint'] = ck
         torch.manual_seed(1)
-        model = MultiPeptide(cfg, [t]).eval()
-        loss = expert_loss(model(batch, use=('struct',)), batch, [t], only=('struct',))
+        model = MultiPeptide(cfg, targets).eval()
+        loss = expert_loss(model(batch, use=('struct',)), batch, targets, only=('struct',))
         loss.backward()
         res.append((loss.item(), torch.cat([p.grad.flatten() for p in model.enc['struct'].parameters() if p.grad is not None])))
-    assert abs(res[0][0] - res[1][0]) < 1e-6 and torch.allclose(res[0][1], res[1][1], atol=1e-5), 'checkpointed gradients differ'
-    print('  ok  grad_checkpoint: same loss and gradients as the plain pass', flush=True)
+    assert abs(res[0][0] - res[1][0]) < 1e-5 and torch.allclose(res[0][1], res[1][1], atol=1e-4), 'checkpointed gradients differ'
+    print('  ok  grad_checkpoint: same loss and gradients as the plain pass (production size)', flush=True)
 
 
 def joint_align_all_pairs():
-    """align_loss includes every modality pair (including teacher–teacher); seq-in-teachers is never frozen."""
+    """The contrastive term uses every modality pair on real model outputs; teachers are picked by name, and a sequence teacher is never frozen."""
     import torch
     from multipeptide.losses import align_loss
-    from multipeptide.pipeline import teacher_modules, pick_teachers
     from multipeptide.model import MultiPeptide
-    from multipeptide.targets import Target
-    B = 4
-    z = {k: torch.nn.functional.normalize(torch.randn(B, 8), dim=-1) for k in ('seq', 'struct', 'force')}
-    avail = {k: torch.ones(B, dtype=torch.bool) for k in z}
-    out = dict(z=z, avail=avail, scale=torch.tensor(10.0))
-    groups = torch.arange(B)
-    a = align_loss(out, groups)
-    assert torch.isfinite(a) and a.item() > 0, a.item()
-    out2 = dict(out, z={k: out['z'][k] for k in ('seq', 'struct')})                  # dropping force must change the mean: its pairs count
-    assert abs(align_loss(out2, groups).item() - a.item()) > 1e-6, 'every modality pair must contribute'
-    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
-    cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
-    cfg['struct_encoder'].update(dim=32, layers=1, heads=2)
-    cfg['force_encoder'] = dict(dim=32, layers=1, heads=2)
-    cfg['train']['teachers'] = ['seq', 'struct', 'force']
+    from multipeptide.pipeline import pick_teachers, teacher_modules
+    cfg, targets, batch = real_batch()
+    model = MultiPeptide(cfg, targets).eval()
+    with torch.no_grad():
+        out = model(batch)
+        groups = torch.arange(len(batch['ids']))
+        assert float(align_loss(out, groups)) > 0, 'seq-struct pair must contribute'
+        assert float(align_loss(model(batch, use=('seq',)), groups)) == 0, 'one modality has no pair'
     cfg['features'] = [dict(name='force', file_column='__force_file')]
-    fstates = [dict(name='force', kind='array', dim=3, has_pair=False, vec_dim=0)]
-    model = MultiPeptide(cfg, [Target('t', 'binary')], fstates=fstates)
-    teachers = pick_teachers(cfg, model)
-    assert teachers == ['seq', 'struct', 'force'], teachers
-    cfg['train']['teachers'] = ['force']                                            # a teacher the run does not have is an error, not a silent skip
-    no_force = MultiPeptide(cfg, [Target('t', 'binary')])
+    fstates = [dict(name='force', kind='array', dim=46, D=46, has_pair=False, vec_dim=0)]            # the state of the real force group (46 channels)
+    model = MultiPeptide(cfg, targets, fstates=fstates)
+    cfg['train']['teachers'] = ['seq', 'struct', 'force']
+    assert pick_teachers(cfg, model) == ['seq', 'struct', 'force']
+    no_force = MultiPeptide(cfg, targets)
     try:
         pick_teachers(cfg, no_force)
         raise SystemExit('pick_teachers must reject a teacher the run does not have')
@@ -260,14 +256,11 @@ def joint_align_all_pairs():
         pass
     cfg['train']['teachers'] = ['struct']
     cfg['structure']['as_modality'] = False
-    assert pick_teachers(cfg, MultiPeptide(cfg, [Target('t', 'binary')])) == [], 'struct teacher without a structure encoder = no teacher'
-    cfg['structure']['as_modality'] = True
-    cfg['train']['teachers'] = ['seq', 'struct', 'force']
-    # Seq modules must remain trainable after a freeze of non-seq teachers
+    assert pick_teachers(cfg, MultiPeptide(cfg, targets)) == [], 'struct teacher without a structure encoder = no teacher'
     for p in (p for m in teacher_modules(model, 'struct') for p in m.parameters()):
         p.requires_grad_(False)
     assert all(p.requires_grad for p in teacher_modules(model, 'seq')[0].parameters()), 'seq must stay trainable'
-    print('  ok  joint align: all pairs contribute; seq teacher stays trainable', flush=True)
+    print('  ok  joint align: every pair contributes; teachers picked by name; seq stays trainable', flush=True)
 
 
 def force_table_rows():

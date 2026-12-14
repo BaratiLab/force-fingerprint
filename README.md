@@ -14,7 +14,7 @@ sequence *and* structure, and ships a model that **needs only a sequence at pred
 
 ## Where this fits
 
-**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** residual fusion of sequence + structure + force fingerprints on the MD cohort — one pipeline under `force_modality/` (train multimodal → score `infer: sequence` and `infer: train-modalities`). See [`force_modality/README.md`](force_modality/README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** residual fusion of sequence + structure + force fingerprints on the MD cohort — one pipeline under `force_modality/` (train the sequence-only, sequence+structure, sequence+force and sequence+structure+force models, then score each on every subset of its modalities as inference input). See [`force_modality/README.md`](force_modality/README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 > **About the bundled demo:** `examples/demo_only_data/` holds a small demo table (section 2). It is for checking that the code runs, **not** a realistic use case - its targets (AlphaFold pLDDT, GO-derived labels) are not properties you would actually predict.
 
