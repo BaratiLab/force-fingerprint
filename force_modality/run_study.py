@@ -25,63 +25,43 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+
+import pandas as pd
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 TARGET = 'go_terms'
 
+# Settings shared by every variant. The study aligns nothing contrastively (no joint phase, no InfoNCE): a teacher can only reach the
+# sequence path through the task loss and the residual gains.
 COMMON = [
     'data.min_label_count=10',
-    'model.head=residual',
     'train.grad_checkpoint=true',
     'structure.domains=false',
     'structure.min_plddt=0',
     'struct_encoder.dim=256', 'struct_encoder.layers=8', 'struct_encoder.heads=8',
     'force_encoder.dim=256', 'force_encoder.layers=8', 'force_encoder.heads=8',
     'train.teacher_dropout=0.5',
+    'train.joint_epochs=0', 'loss.lambda_align=0',
 ]
+RESIDUAL = ['model.head=residual', 'loss.gain_l1=0.001']                       # sequence + gated-by-gain teachers
+CEILING = ['model.head=gated', 'train.teacher_dropout=0.0']                    # a teacher alone may own the prediction (upper bound of that modality)
+STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
+FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
 
-# name -> (structure_cli, need_force, train_mods_label, extra --set)
+# name -> (structure flag of `mp.py train`, needs --force-tsv, what was trained, extra --set)
 VARIANTS = {
-    'seq': ('off', False, 'sequence', [
-        'train.teachers=[]', 'train.joint_epochs=0', 'structure.as_modality=false', 'loss.lambda_align=0',
-    ]),
-    'res_struct': ('on', False, 'sequence+structure', [
-        'train.teachers=[struct]', 'train.joint_epochs=0', 'structure.as_modality=true',
-        'loss.lambda_align=0', 'loss.gain_l1=0.001',
-    ]),
-    'res_force': ('on', True, 'sequence+force', [
-        'train.teachers=[force]', 'train.joint_epochs=0', 'structure.as_modality=false',
-        'loss.lambda_align=0', 'loss.gain_l1=0.001',
-    ]),
-    'res_struct_force': ('on', True, 'sequence+structure+force', [
-        'train.teachers=[struct,force]', 'train.joint_epochs=0', 'structure.as_modality=true',
-        'loss.lambda_align=0', 'loss.gain_l1=0.001',
-    ]),
-    'struct_only': ('on', False, 'structure_ceiling', [
-        'train.teachers=[struct]', 'train.joint_epochs=0', 'structure.as_modality=true',
-        'loss.lambda_align=0', 'model.head=gated', 'train.teacher_dropout=0.0',
-    ]),
-    'force_only': ('on', True, 'force_ceiling', [
-        'train.teachers=[force]', 'train.joint_epochs=0', 'structure.as_modality=false',
-        'loss.lambda_align=0', 'model.head=gated', 'train.teacher_dropout=0.0',
-    ]),
-    'force_stiffness': ('on', True, 'force_ceiling[stiffness]', [
-        'train.teachers=[force]', 'train.joint_epochs=0', 'structure.as_modality=false',
-        'loss.lambda_align=0', 'model.head=gated', 'train.teacher_dropout=0.0',
-        'forces.groups=[stiffness]',
-    ]),
-    'force_coupling': ('on', True, 'force_ceiling[coupling]', [
-        'train.teachers=[force]', 'train.joint_epochs=0', 'structure.as_modality=false',
-        'loss.lambda_align=0', 'model.head=gated', 'train.teacher_dropout=0.0',
-        'forces.groups=[coupling]',
-    ]),
-    'force_chi': ('on', True, 'force_ceiling[chi]', [
-        'train.teachers=[force]', 'train.joint_epochs=0', 'structure.as_modality=false',
-        'loss.lambda_align=0', 'model.head=gated', 'train.teacher_dropout=0.0',
-        'forces.groups=[chi]',
-    ]),
+    'seq':              ('off', False, 'sequence', ['train.teachers=[]', 'structure.as_modality=false', 'model.head=residual']),
+    'res_struct':       ('on', False, 'sequence+structure', [*STRUCT, *RESIDUAL]),
+    'res_force':        ('on', True, 'sequence+force', [*FORCE, *RESIDUAL]),
+    'res_struct_force': ('on', True, 'sequence+structure+force', ['train.teachers=[struct,force]', 'structure.as_modality=true', *RESIDUAL]),
+    'struct_only':      ('on', False, 'structure_ceiling', [*STRUCT, *CEILING]),
+    'force_only':       ('on', True, 'force_ceiling', [*FORCE, *CEILING]),
+    'force_stiffness':  ('on', True, 'force_ceiling[stiffness]', [*FORCE, *CEILING, 'forces.groups=[stiffness]']),
+    'force_coupling':   ('on', True, 'force_ceiling[coupling]', [*FORCE, *CEILING, 'forces.groups=[coupling]']),
+    'force_chi':        ('on', True, 'force_ceiling[chi]', [*FORCE, *CEILING, 'forces.groups=[chi]']),
 }
 
 DEFAULT_VARIANTS = ','.join(VARIANTS)
@@ -166,7 +146,6 @@ def main():
 
     # Canonical copies for the study folder
     if not a.dry_run:
-        import shutil
         dest = os.path.join(ROOT, 'force_modality', 'out')
         os.makedirs(dest, exist_ok=True)
         for src, name in (
@@ -180,7 +159,6 @@ def main():
 
 
 def test_csv_for(a, out, dry):
-    import pandas as pd
     p = os.path.join(out, 'test_proteins.csv')
     if not dry and not os.path.exists(p):
         df = pd.read_csv(a.table, dtype=str).fillna('')

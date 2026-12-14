@@ -62,7 +62,7 @@ def get_plm(cfg, recs, log=print):
 
 # ----------------------------------------------------------------------------- predict / evaluate
 @torch.no_grad()
-def forward_all(model, loader, targets, dev, use=None, control=None, skip_unused=False):
+def forward_all(model, loader, targets, dev, use=None, control=None):
     """-> dict(ids, groups, pred{t: [N,...] natural scale}, y{t}, m{t}, z{mod}, avail{mod})."""
     model.eval()
     acc = dict(ids=[], groups=[], plen=[], slen=[], pred={t.name: [] for t in targets}, y={t.name: [] for t in targets},
@@ -76,7 +76,7 @@ def forward_all(model, loader, targets, dev, use=None, control=None, skip_unused
             k = control.split(':', 1)[1]
             b['feat'][k] = {kk: v.roll(1, 0) for kk, v in b['feat'][k].items()}
             b['has'][k] = b['has'][k].roll(1, 0)
-        o = model(to_dev(b, dev), use, skip_unused)
+        o = model(to_dev(b, dev), use)
         acc['ids'] += b['ids']; acc['groups'] += b['groups']
         acc['plen'].append(b['mask'].sum(1)); acc['slen'].append(b['smask'].sum(1))
         for t in targets:
@@ -134,14 +134,12 @@ def teacher_modules(model, k):
 
 
 def pick_teachers(cfg, model):
-    """train.teachers restricted to this run's modalities. Missing modalities are skipped quietly.
-    Explicit empty list [] means no teachers (single-phase seq training). None / missing defaults to [struct]."""
-    raw = cfg['train'].get('teachers', None)
-    want = ['struct'] if raw is None else list(raw)
-    have = set(model.mods)
-    skipped = [k for k in want if k not in have]
-    if skipped:
-        print(f'[train] skipping teachers not in this run: {skipped} (have {list(model.mods)})')
+    """train.teachers as a list of this run's modalities. `struct` (the config default) just means 'no teacher' when the run has no structure
+    encoder; any other name the run does not have is an error, so a missing --force-tsv cannot silently turn into a sequence-only run.
+    An empty list means no teachers (single-phase training)."""
+    want = [k for k in (cfg['train'].get('teachers') or []) if k != 'struct' or 'struct' in model.mods]
+    unknown = [k for k in want if k not in model.mods]
+    assert not unknown, f'train.teachers {want} names modalities this run does not have: {unknown} (have {list(model.mods)})'
     return [k for k in model.mods if k in want]
 
 
@@ -206,7 +204,7 @@ def fit_teacher(model, tk, loaders, targets, cfg, dev, log, freeze=True):
     params = [p for m in teacher_modules(model, tk) for p in m.parameters()]
 
     def loss_fn(m_, bd, gid, ep):
-        out = m_(bd, use=(tk,), skip_unused=True)
+        out = m_(bd, use=(tk,))
         lu = expert_loss(out, bd, targets, only=(tk,))
         return lu, [0.0, 0.0, lu.item()]
     hist, score = fit(model, f'teacher:{tk}', params, cfg['train']['teacher_epochs'], loss_fn, (tk,), loaders, targets, cfg, dev, log)
@@ -366,7 +364,7 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         lu = expert_loss(out, bd, targets, only=student)
         loss = lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la
         if gain_l1 > 0:
-            loss = loss + gain_l1 * model.gate.abs().mean()
+            loss = loss + gain_l1 * model.gain_penalty()
         return loss, [lt.item(), la.item(), lu.item()]
     h, _ = fit(model, 'student' if teacher else 'train', [p for p in model.parameters() if p.requires_grad], t_['epochs'], student_loss,
                ('seq',), loaders[:2], targets, cfg, dev, log, frozen=frozen)
@@ -413,6 +411,7 @@ def load_run(run_dir, dev):
     out = []
     for p in paths:
         ck = torch.load(p, map_location='cpu')
+        ck['cfg']['structure'].setdefault('domains', bool(ck['domains']))      # runs from before this setting existed: the guide was on whenever it had domains
         targets = [Target.from_state(s) for s in ck['targets']]
         model = MultiPeptide(ck['cfg'], targets, len(ck['domains'] or []), ck['features']).to(dev)
         model.load_state_dict(ck['model']); model.eval()
@@ -442,7 +441,7 @@ def predict(run_dir, csv, out_csv, structure='off', sets=(), log=print):
         use = tuple(m for m in model.mods if not model.needs_structure(m)) if seq_only else None     # without a structure only the sequence (and table columns) exist
         ld = DataLoader(ProteinSet(recs, None, plm, False, 0, ck['domains'], ck['features']),
                         batch_size=c['train']['batch_size'], collate_fn=functools.partial(collate, targets=targets, fstates=ck['features']))
-        acc = forward_all(model, ld, targets, dev, use, skip_unused=seq_only)
+        acc = forward_all(model, ld, targets, dev, use)
         for t in targets:
             p = acc['pred'][t.name]
             if t.kind in ('regression', 'binary'):

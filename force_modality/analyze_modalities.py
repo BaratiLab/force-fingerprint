@@ -23,7 +23,6 @@ import sys
 
 import numpy as np
 import pandas as pd
-import torch
 from torch.utils.data import DataLoader
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -31,6 +30,7 @@ sys.path.insert(0, ROOT)
 
 from multipeptide.data import ProteinSet, build_records, collate  # noqa: E402
 from multipeptide.pipeline import apply_overrides, device, forward_all, get_plm, load_run  # noqa: E402
+from run_study import DEFAULT_VARIANTS  # noqa: E402  (the variant list lives in one place)
 
 TARGET = 'go_terms'
 
@@ -51,7 +51,7 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
     dev = device()
     members = load_run(run_dir, dev)
     model, targets, ck = members[0]
-    cfg = apply_overrides(dict(ck['cfg']), [f'data.cache_dir={cache_dir}', 'structure.min_plddt=0', 'structure.domains=false'])
+    cfg = apply_overrides(dict(ck['cfg']), [f'data.cache_dir={cache_dir}', 'structure.min_plddt=0'])
     cfg['data']['csv'] = test_csv
     if tsv and any(st.get('name') == 'force' for st in (ck.get('features') or [])):
         cfg.setdefault('forces', {})['tsv'] = tsv
@@ -80,7 +80,7 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
         stem = os.path.join(out_dir, f'{name}__infer_{infer}')
         npz = f'{stem}_{TARGET}_probs.npz'
         if not os.path.exists(npz):
-            acc = forward_all(model, ld, targets, dev, use=use, skip_unused=use is not None)
+            acc = forward_all(model, ld, targets, dev, use=use)
             dump_probs(acc, targets, npz)
             print(f'[analyze] {name}: infer={infer} -> {npz}', flush=True)
         outs[f'{name}  [infer: {infer}]'] = npz
@@ -94,9 +94,8 @@ def main():
     ap.add_argument('--runs', default='runs/study')
     ap.add_argument('--out', default='runs/study/modality_analysis')
     ap.add_argument('--min-count', type=int, default=10)
-    ap.add_argument('--cache-dir', default='cache/study')
-    ap.add_argument('--variants',
-                    default='seq,res_struct,res_force,res_struct_force,struct_only,force_only,force_stiffness,force_coupling,force_chi')
+    ap.add_argument('--cache-dir', default='cache')
+    ap.add_argument('--variants', default=DEFAULT_VARIANTS)
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
 

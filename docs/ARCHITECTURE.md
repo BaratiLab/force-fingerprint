@@ -1,135 +1,102 @@
-# Force multi-modality architecture
+# Force multi-modality study: design and workflow
 
-## What the system is for
+## Question
 
-You have ~512 proteins with MD **force fingerprints**. The task is multilabel **GO Molecular Function** prediction. The architectural question is: can structure and/or force add anything on top of a strong sequence model, without InterPro domain shortcuts (naive CA geometry only)?
+Can structure and/or MD force fingerprints add anything on top of a strong sequence model for multilabel GO Molecular Function prediction, when the structure branch is a plain C-alpha contact graph (no InterPro domains)?
+The design rule: **the sequence model is what gets deployed**; structure and force are optional teachers that reach the prediction only through a controlled residual.
 
-The design answers that with one rule: **sequence is the deploy path**; structure and force are optional teachers that may only help through a controlled residual.
+## 1. Data
 
----
+1. `normalized-features.tsv`: one row per simulated residue; `system` is the protein id; the channels are the class-normalised `*_z` features (stiffness, coupling, chi, kurtosis, ...; virial columns are consistency checks, never channels).
+2. `force_modality/make_force_benchmark.py` joins those systems to sequences and GO-MF labels (only the three GO root terms removed) and makes a group-aware 80/10/10 split with no curation filters: `force_modality/out/force_all.csv`.
+3. Structures come from a local file, then the PDB, then AlphaFold DB. The study sets `structure.min_plddt=0` so no model is filtered away.
+4. `multipeptide/forces.py` aligns each MD residue string to the structure's C-alpha sequence. Truncated tails and unmatched residues are masked, chi NaNs become 0 plus a missing flag, and a protein needs `forces.min_coverage` of its residues covered.
 
-## Data path (before any neural net)
-
-1. **Force TSV** (`normalized-features.tsv`): one row per simulated residue, `system` = protein id, channels = class-normalized `*_z` features (stiffness / coupling / χ / etc.; virials excluded).
-2. **Benchmark table** (`force_all.csv`): those systems joined to sequences + GO-MF labels, **group-aware 80/10/10** split, **no InterPro column**.
-3. **Structures**: local PDB/CIF → PDB id → AFDB. The study sets `min_plddt=0` so AF models are not filtered away for this comparison.
-4. **Force ↔ structure alignment** (`multipeptide/forces.py`): MD residue string is aligned to the structure CA sequence. Truncated tails / unmatched residues are **masked**. χ NaNs become 0 plus a missing-flag channel. Proteins with force coverage below ~0.6 are dropped.
-
-So every protein that enters training has: sequence, optional 3D graph, optional per-residue force array on that graph.
-
----
-
-## Three encoders (modalities)
+## 2. Encoders
 
 ```
-sequence  → frozen ESM-2 (35M) → small SeqEncoder adapter
-structure → CA contact graph GNN (StructEncoder)          [only if as_modality=true]
-force     → same graph + ArrayEncoder over force channels
+sequence  frozen ESM-2 -> small transformer adapter
+structure C-alpha contact graph -> geometry-only graph network          (only when structure.as_modality=true)
+force     the same graph + per-residue force channels -> graph network   (modality `force`)
 ```
 
-Important switch: `structure.as_modality=false` still loads coordinates so the force array has a residue graph, but **there is no structure encoder/expert**. That is how “seq + force” works without pretending you have a structure teacher.
+`structure.as_modality=false` still loads coordinates, because the force array needs a residue graph, but creates no structure encoder or expert. That is how "sequence + force" runs without a structure teacher.
+Study sizes: structure and force networks 256 wide, 8 layers; the sequence adapter is smaller; ESM-2 stays frozen.
 
-Sizes in the study: adapters ~256-dim × 8 layers for struct/force; sequence adapter is smaller. ESM stays frozen.
+## 3. Prediction head
 
----
+Residual head (the default; used by every `res_*` variant):
 
-## How predictions are formed (the head)
+    logit[GO term] = E_seq + sum over m of  g[GO term, m] * E_m
 
-**Residual head (study default):**
+`E_seq` and `E_m` are each modality's own expert head, and `g` is one gain per GO term and modality, initialised at 0 and penalised by `loss.gain_l1`. At initialisation the model is exactly the sequence model.
+There is no interaction network on this path. A modality that is not used (hidden, absent or outside `use`) has weight 0, so a structure-only or force-only path contains no sequence logits; a path without sequence gives each modality weight 1.
 
-\[
-\text{logit}_{\text{GO}} = E_{\text{seq}} + \sum_m g_{\text{GO},m}\, E_m
-\]
+Gated head (`model.head=gated`): softmax weights over the experts plus a zero-initialised interaction network. The study uses it only for the modality ceilings (`struct_only`, `force_only`, `force_*`), where a modality alone may own the prediction.
 
-- \(E_{\text{seq}}\) = sequence expert logits
-- \(E_m\) = structure / force expert logits
-- \(g\) = **per GO term × modality gains**, initialized at **0**, lightly L1-penalized (`gain_l1≈1e-3`)
+## 4. Training
 
-At init, the model is exactly the sequence model. Structure/force can only move a GO term’s logit if that term learns a useful nonzero gain. There is **no interaction MLP** on the residual path, so other modalities cannot sneak signal in when \(g=0\).
+Per modality, in order (`multipeptide/pipeline.py`, `train_model`):
 
-**Gated head:** softmax mixture of experts + interaction MLP. Used only for **ceilings** (`struct_only`, `force_only`, channel groups) so a weak modality can own the prediction and show its upper bound.
-
----
-
-## Training schedule
-
-The codebase supports a three-phase recipe (A → J → B):
-
-| Phase | Idea |
+| Phase | What happens |
 |---|---|
-| **A** teacher warmup | Train structure/force expert alone, then freeze encoder (seq never freezes) |
-| **J** joint align | Full pairwise InfoNCE into one embedding space |
-| **B** student / residual | Task loss on the deploy path; early-stop on **seq-only** validation |
+| A | Each listed teacher (`train.teachers`) is trained alone on its expert loss; early stopping on its own validation score. |
+| J | If `train.joint_epochs > 0` and `loss.lambda_align > 0`: all modalities train together with a pairwise contrastive loss; selection on the sequence-only path. |
+| freeze | Non-sequence teachers (encoder, norm, expert) are frozen; their projection heads stay trainable. |
+| B | Sequence side, gains and heads train on the task loss (+ expert and contrastive terms); teachers are hidden with probability `train.teacher_dropout`. Model selection always uses the sequence-only validation score. |
 
-**This study turns Phase J off** (`joint_epochs=0`, `lambda_align=0`). Reason: structure/force alone are near the frequency baseline (~0.4 Fmax vs seq ~0.59); contrastive distillation was causing negative transfer. So training is: optional short teacher warmup → residual student with gains, teacher dropout so the seq-only deploy path is exercised.
+The study turns phase J and the contrastive term off in every variant (`joint_epochs=0`, `lambda_align=0`), so a teacher influences the sequence path only through the task loss and the gains. The default `config.yaml` keeps them on.
 
-Early stopping and model selection always care about **sequence-only** validation — matching how you ship the model.
+## 5. Variants
 
----
+One protein set, one split, one scorer.
 
-## Study arms (what gets compared)
+| Variant | Trained with | Head | Question |
+|---|---|---|---|
+| `seq` | sequence | residual | baseline |
+| `res_struct` | sequence + structure | residual | does structure help? |
+| `res_force` | sequence + force | residual | does force help? |
+| `res_struct_force` | sequence + structure + force | residual | both together |
+| `struct_only`, `force_only` | that modality | gated | how much signal does it carry alone? |
+| `force_stiffness`, `force_coupling`, `force_chi` | one force channel group | gated | which channels carry signal? |
 
-One protein set, one split, one scorer:
+## 6. Evaluation
 
-| Arm | Train | Role |
-|---|---|---|
-| `seq` | sequence only | baseline |
-| `res_struct` | seq + structure residual | does structure help? |
-| `res_force` | seq + force residual | does force help? |
-| `res_struct_force` | all three residual | full fusion |
-| `struct_only` / `force_only` | gated ceilings | how good is this modality alone? |
-| `force_stiffness` / `coupling` / `chi` | force channel subsets | which MD channels carry GO signal |
+Each multimodal checkpoint is scored twice on the same test proteins and GO vocabulary:
 
----
-
-## Evaluation (why the table has two rows per model)
-
-Each multimodal checkpoint is scored twice:
-
-1. **`infer: sequence`** — drop structure/force at test time (**deploy**)
-2. **`infer: train modalities`** — feed what it was trained with
-
-That separates two questions:
-
-- Did multimodal training improve the **sequence-only** product?
-- Does the modality help **when you have it** at inference?
-
-`force_modality/analyze_modalities.py` goes further and scores true modality-alone paths (structure-only / force-only forwards). `force_modality/export_gains.py` dumps the learned \(g\) per GO term so you can see which functions “wanted” force or structure.
-
-Metrics: Fmax + micro/macro AUPR + bootstrap CIs on the same test proteins / GO vocabulary.
-
-Example score-table names:
-
-| Name | Meaning |
+| Row name | Meaning |
 |---|---|
-| `res_force  [train: sequence+force \| infer: sequence]` | Trained with force residual; at inference only the AA sequence is given |
-| `res_force  [train: sequence+force \| infer: sequence+force]` | Same checkpoint; at inference sequence + force are given |
+| `res_force  [train: sequence+force \| infer: sequence]` | trained with force, given only the sequence at test time (the deployed path) |
+| `res_force  [train: sequence+force \| infer: sequence+force]` | the same checkpoint, given sequence and force |
 
----
+That separates "did multimodal training improve the sequence-only product" from "does the modality help when it is available". `force_modality/analyze_modalities.py` additionally scores each modality alone (structure-only, force-only forward passes), and `force_modality/export_gains.py` writes the learned gain of every GO term.
+Metrics: Fmax, micro/macro AUPR and bootstrap intervals (`benchmark/score.py`).
 
-## What the results say about the design
+## 7. Run it
 
-- Sequence carries almost all GO-MF signal.
-- Residual + structure+force is a small bump (~0.591 → ~0.611 Fmax); CIs overlap.
-- Force residual **without** structure hurts the seq deploy path — exactly the failure mode the residual was meant to soften, and why gains start at 0 and align is off.
-- Channel ablations: χ least harmful; coupling alone can hurt.
+```bash
+python force_modality/make_force_benchmark.py \
+  --features normalized-features.tsv \
+  --manifest data_branch/mf_manifest_from_data_dpfunc.tsv \
+  --table benchmark_tables/slide11/full.csv \
+  --structure-dir data_branch/filtered_mf_reshuffled/structures \
+  --out force_modality/out/force_all.csv
 
----
-
-## End-to-end repo flow
-
-```
-normalized-features.tsv
-        ↓ make_force_benchmark.py
-force_all.csv
-        ↓ run_study.py / run_study.sh
-train each arm → predict (seq + train-mods) → score → ceilings → gains
-        ↓
-runs/study/scores.md
+bash force_modality/run_study.sh          # PY=..., CSV=..., TSV=..., OUT=... override the defaults; choose a GPU with CUDA_VISIBLE_DEVICES
 ```
 
-Core library: `multipeptide/` + `mp.py`. Study orchestration: `force_modality/`. Shared scorer: `benchmark/score.py`.
+| Output | Content |
+|---|---|
+| `runs/study/scores.md`, `scores.csv` | Fmax / AUPR of every row above |
+| `runs/study/modality_analysis/` | each modality alone |
+| `runs/study/gains/` | residual gains per GO term |
+| `force_modality/out/` | copies of the main tables |
 
-**Summary:** strong seq deploy model, optional physical teachers admitted only through per-GO residual gains, evaluated both as a sequence product and with modalities available.
+Training is heavy (256-wide, 8-layer graph networks); run it on the GPU machine. Checks that run on a laptop: `python tests/smoke.py`.
 
-See also [`STUDY_ARCHITECTURE.md`](STUDY_ARCHITECTURE.md) for the compact study map and reproduce commands.
+## 8. Known limits
+
+- **In-sample teacher logits.** In phase B the gains and the sequence expert are fitted on the same proteins the frozen teachers were trained on, so the teacher logits seen there are more confident than on new proteins. This can inflate the gains and can teach the sequence expert to lean on what the teacher already covers. Out-of-fold teacher logits would remove it; they are not implemented, and the effect has not been measured.
+- **What is selected.** Early stopping and model choice use only the sequence-only validation path; the path with modalities is never tuned on validation, so its rows are context, not a tuned result.
+- **Many gains, few proteins.** One gain per GO term and modality on a few hundred training proteins can overfit; `loss.gain_l1` is the only regulariser.
+- **Single split and seed.** Differences between rows should be read against the bootstrap intervals, not as exact gaps.

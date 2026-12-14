@@ -1,7 +1,7 @@
 """End-to-end smoke test on the demo data (real proteins and structure files; its targets are only for exercising the code; no network, no mock data): every supported option is exercised by one of
 two scenarios, plus a few cheap checks. Each model trains 1 epoch through the real command line.  Run:  python tests/smoke.py  (about 10 minutes)
 
-  scenario A  "sequence at inference"   the DEFAULT configuration (InterPro domain column on): frozen structure teacher -> sequence student, one model per target
+  scenario A  "sequence at inference"   the DEFAULT configuration (naive structure graph network, no InterPro guide): frozen structure teacher -> sequence student, one model per target
                                         (chosen automatically because --mode is omitted), prediction on the sequence alone
   scenario B  "sequence + structure at  the other flags together: one joint model, a tabular feature group, per-residue array features
               inference"                (X, pair, prior, vec), a user `group` column; prediction run both on the sequence alone and
@@ -160,12 +160,17 @@ def residual_head_init():
             torch.nn.init.normal_(p)                        # a loud structure expert must still not move the logits while its gain is 0
         loud = model(batch)
     assert torch.allclose(out['logits']['t'], out['expert']['seq']['t'], atol=1e-6), 'residual head must start at the sequence expert'
+    with torch.no_grad():                                                           # a loud sequence expert must not reach a structure-only path
+        model.expert['seq'][1].bias.fill_(5.0)
+        alone = model(batch, use=('struct',))
+        assert torch.allclose(alone['logits']['t'], alone['expert']['struct']['t'], atol=1e-6), 'sequence expert leaked into the structure-only path'
+        model.expert['seq'][1].bias.zero_()
     assert torch.allclose(out['logits']['t'], seq_only['logits']['t'], atol=1e-6) and torch.allclose(loud['logits']['t'], out['logits']['t'], atol=1e-6)
     model.gate.data[:, model.mods.index('struct')] = 1.0   # per-logit gains (binary: shape [1,M])
     with torch.no_grad():
         moved = model(batch)
     assert not torch.allclose(moved['logits']['t'], out['logits']['t']), 'a non-zero gain must change the prediction'
-    # interaction MLP must not move residual logits (Chris residual = experts only)
+    # the interaction MLP must not move residual logits (experts only)
     with torch.no_grad():
         for p in model.int_head.parameters():
             torch.nn.init.normal_(p, std=1.0)
@@ -194,7 +199,7 @@ def checkpoint_equivalence():
         cfg['train']['grad_checkpoint'] = ck
         torch.manual_seed(1)
         model = MultiPeptide(cfg, [t]).eval()
-        loss = expert_loss(model(batch, use=('struct',), skip_unused=True), batch, [t], only=('struct',))
+        loss = expert_loss(model(batch, use=('struct',)), batch, [t], only=('struct',))
         loss.backward()
         res.append((loss.item(), torch.cat([p.grad.flatten() for p in model.enc['struct'].parameters() if p.grad is not None])))
     assert abs(res[0][0] - res[1][0]) < 1e-6 and torch.allclose(res[0][1], res[1][1], atol=1e-5), 'checkpointed gradients differ'
@@ -213,10 +218,10 @@ def joint_align_all_pairs():
     avail = {k: torch.ones(B, dtype=torch.bool) for k in z}
     out = dict(z=z, avail=avail, scale=torch.tensor(10.0))
     groups = torch.arange(B)
-    # Previously teacher–teacher pairs were skipped; both calls must now match and be > 0.
-    a = align_loss(out, groups, skip=('struct', 'force'))
-    b = align_loss(out, groups, skip=())
-    assert torch.isfinite(a) and a.item() > 0 and abs(a.item() - b.item()) < 1e-6, (a.item(), b.item())
+    a = align_loss(out, groups)
+    assert torch.isfinite(a) and a.item() > 0, a.item()
+    out2 = dict(out, z={k: out['z'][k] for k in ('seq', 'struct')})                  # dropping force must change the mean: its pairs count
+    assert abs(align_loss(out2, groups).item() - a.item()) > 1e-6, 'every modality pair must contribute'
     cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
     cfg['seq_encoder'].update(plm_dim=16, dim=32, layers=1, heads=2)
     cfg['struct_encoder'].update(dim=32, layers=1, heads=2)
@@ -227,6 +232,18 @@ def joint_align_all_pairs():
     model = MultiPeptide(cfg, [Target('t', 'binary')], fstates=fstates)
     teachers = pick_teachers(cfg, model)
     assert teachers == ['seq', 'struct', 'force'], teachers
+    cfg['train']['teachers'] = ['force']                                            # a teacher the run does not have is an error, not a silent skip
+    no_force = MultiPeptide(cfg, [Target('t', 'binary')])
+    try:
+        pick_teachers(cfg, no_force)
+        raise SystemExit('pick_teachers must reject a teacher the run does not have')
+    except AssertionError:
+        pass
+    cfg['train']['teachers'] = ['struct']
+    cfg['structure']['as_modality'] = False
+    assert pick_teachers(cfg, MultiPeptide(cfg, [Target('t', 'binary')])) == [], 'struct teacher without a structure encoder = no teacher'
+    cfg['structure']['as_modality'] = True
+    cfg['train']['teachers'] = ['seq', 'struct', 'force']
     # Seq modules must remain trainable after a freeze of non-seq teachers
     for p in (p for m in teacher_modules(model, 'struct') for p in m.parameters()):
         p.requires_grad_(False)
@@ -281,16 +298,15 @@ if __name__ == '__main__':
     print('scenario B: sequence + structure at inference (every extra input)')
     ext = extended_csv()
     b, out = train('B_staged_joint', [*T2, '--mode', 'joint', '--features', 'plddt=af_plddt', '--feature-files', 'bfac=bfac_file'], csv=ext)
-    assert '[domain]' not in out, 'no interpro column -> no domain guide'
+    assert 'InterPro guide on' not in out, 'no interpro column -> no domain guide'
     show('B  joint, tabular + array features, group column', b)
     predict('B  predict, sequence only', b, ext, False, 'sequence-only')
     predict('B  predict, --structure on', b, ext, True, 'sequence + structure')
 
-    print('three-teacher joint (seq+struct; force skipped without --force-tsv)')
-    tj, out = train('A_three_teacher', T2, sets=['train.teachers=[seq,struct,force]', 'model.head=residual'], stdin=subprocess.DEVNULL)
-    assert 'skipping teachers not in this run: [\'force\']' in out or 'freeze=[\'struct\']' in out or "freeze=['struct']" in out, out[-1200:]
-    assert 'kept trainable (deploy path)' in out or 'teacher:seq' in out, out[-1200:]
-    show('A  teachers=[seq,struct,force] (force skipped; seq not frozen)', tj)
+    print('seq + struct teachers')
+    tj, out = train('A_seq_struct_teachers', T2, sets=['train.teachers=[seq,struct]', 'model.head=residual'], stdin=subprocess.DEVNULL)
+    assert "freeze=['struct']" in out and 'kept trainable (deploy path)' in out, out[-1200:]
+    show('A  teachers=[seq,struct] (seq stays trainable, struct frozen)', tj)
 
     print('residual head')
     rr, out = train('A_residual', T2, sets=['model.head=residual', 'loss.gain_l1=0.001'], stdin=subprocess.DEVNULL)

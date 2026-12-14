@@ -15,12 +15,9 @@ def info_nce(za, zb, scale, groups):
     return 0.5 * (F.cross_entropy(logits, tgt) + F.cross_entropy(logits.T, tgt))
 
 
-def align_loss(out, groups, skip=()):
-    """Mean symmetric InfoNCE over every pair of available modalities (only proteins having both).
-
-    `skip` is retained for API compatibility but ignored: every pair of modalities in `out['z']`
-    contributes, including teacher–teacher pairs, so seq / struct / force share one joint space."""
-    del skip  # joint embedding: never drop a modality pair
+def align_loss(out, groups):
+    """Mean symmetric InfoNCE over every pair of available modalities in `out['z']` (only proteins having both), teacher-teacher pairs
+    included, so seq / struct / force share one joint space."""
     losses = []
     for a, b in itertools.combinations(list(out['z']), 2):
         ok = out['avail'][a] & out['avail'][b]

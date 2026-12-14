@@ -1,7 +1,7 @@
 """Benchmark table of EVERY protein that has force data (no curation filters: monomer / membrane / homolog / pLDDT filters are not applied).
 
-  python force_modality/make_force_benchmark.py --features ../normalized-features.tsv --manifest ../force-fingerprint/mf_manifest_from_data_dpfunc.tsv \
-      --uniprot ../force-fingerprint/dpfunc_filter_cache/uniprot.tsv --structure-dir ../force-fingerprint/filtered_mf/structures \
+  python force_modality/make_force_benchmark.py --features normalized-features.tsv --manifest data_branch/mf_manifest_from_data_dpfunc.tsv \
+      --table benchmark_tables/slide11/full.csv --structure-dir data_branch/filtered_mf_reshuffled/structures \
       --out force_modality/out/force_all.csv
 
 Rows: the `system`s of the force table. Sequence + accession: the UniProt cache of the DPFunc filter. Labels: DPFunc's own molecular-function terms

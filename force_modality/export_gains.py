@@ -16,20 +16,7 @@ import torch
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, ROOT)
 
-from multipeptide.model import MultiPeptide  # noqa: E402
-from multipeptide.targets import Target  # noqa: E402
-
-
-def load_model(run_dir):
-    path = os.path.join(run_dir, 'per_target', 'go_terms', 'best.pt')
-    if not os.path.exists(path):
-        path = os.path.join(run_dir, 'best.pt')
-    ck = torch.load(path, map_location='cpu')
-    targets = [Target.from_state(s) for s in ck['targets']]
-    model = MultiPeptide(ck['cfg'], targets, len(ck.get('domains') or []), ck['features'])
-    model.load_state_dict(ck['model'])
-    model.eval()
-    return model, targets, ck
+from multipeptide.pipeline import load_run  # noqa: E402
 
 
 def main():
@@ -48,7 +35,7 @@ def main():
         if not os.path.exists(pt):
             print(f'[gains] skip {name}: no checkpoint')
             continue
-        model, targets, ck = load_model(run_dir)
+        model, targets, ck = load_run(run_dir, torch.device('cpu'))[0]
         if not model.residual:
             print(f'[gains] skip {name}: not residual head')
             continue

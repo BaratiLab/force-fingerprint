@@ -244,12 +244,13 @@ class MultiPeptide(nn.Module):
 
     Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities (a frozen teacher's
                         projection head stays trainable, see pipeline.train_model).
-    Prediction        : logits = MLP_int([h_1..h_M]) + sum_m w_m * E_m(h_m)
-                          E_m : per-modality expert head, supervised on its own (auxiliary loss) so every encoder receives gradient
-                                even when another modality already fits the training set;
-                          w_m : per-target softmax gates over the *available* modalities (learned, interpretable);
-                          MLP_int : interaction term, zero-initialised, so training starts from the expert ensemble and learns
-                                    only the residual (an additive model with interactions)."""
+    Prediction        : every modality has an expert head E_m, supervised on its own (auxiliary loss) so every encoder receives gradient even when
+                        another modality already fits the training set. Two ways to combine them (model.head):
+                        gated    : logits = MLP_int(h) + sum_m w_m * E_m, w_m a per-target softmax over the available modalities; MLP_int is
+                                   zero-initialised, so training starts from the expert ensemble;
+                        residual : logits = E_seq + sum_m g[logit, m] * E_m, one gain per output logit and modality, initialised at 0, so training
+                                   starts from the sequence expert. No interaction MLP (trunk / int_head are then unused).
+                        A modality outside `use`, absent for a protein or hidden by dropout has weight 0 in both."""
     def __init__(self, cfg, targets, n_domains=0, fstates=()):
         super().__init__()
         s, g, m, tr = cfg['seq_encoder'], cfg['struct_encoder'], cfg['model'], cfg['train']
@@ -317,27 +318,24 @@ class MultiPeptide(nn.Module):
         return av
 
     def expert_weights(self, keep):
-        """Weights for combining experts.
-        gated    -> [B, n_targets, M] softmax over available modalities.
-        residual -> [B, n_logits, M] with seq weight 1 and other gains from `gate` (0 at init). If seq is absent
-                    (teacher-alone path), the kept modality gets weight 1."""
+        """Weights for combining experts; every weight is zero for a modality that is not kept.
+        gated    -> [B, n_targets, M] softmax over the kept modalities.
+        residual -> [B, n_logits, M]: the sequence expert has weight 1, every other modality its learned gain (0 at init).
+                    A row without sequence (a teacher alone) gives every kept modality weight 1."""
         if not self.residual:
             gl = self.gate.unsqueeze(0).expand(len(keep), -1, -1).masked_fill(~keep.unsqueeze(1), float('-inf'))
             return torch.nan_to_num(torch.softmax(gl, -1))
         si = self.mods.index('seq')
-        B, M = keep.shape
-        D = self.gate.shape[0]
-        has_seq = keep[:, si]
-        w = self.gate.unsqueeze(0).expand(B, -1, -1).clone()          # [B,D,M] gains
-        w[:, :, si] = 1.0
-        # teacher-alone / no-seq path: any kept non-seq modality speaks at weight 1
-        if (~has_seq).any():
-            for mi in range(M):
-                if mi == si:
-                    continue
-                alone = ~has_seq & keep[:, mi]
-                w[alone, :, mi] = 1.0
+        no_seq = ~keep[:, si]
+        w = self.gate.unsqueeze(0).expand(len(keep), -1, -1)                      # [B,D,M] gains
+        w = torch.where(no_seq.view(-1, 1, 1), torch.ones_like(w), w)
+        w = torch.cat([w[:, :, :si], torch.ones_like(w[:, :, si:si + 1]), w[:, :, si + 1:]], 2)
         return w * keep.unsqueeze(1).float()
+
+    def gain_penalty(self):
+        """Mean |gain| of the non-sequence modalities (residual head); the sequence column of `gate` is unused."""
+        cols = [i for i, k in enumerate(self.mods) if k != 'seq']
+        return self.gate[:, cols].abs().mean()
 
     def set_drop(self, probs=None):
         """Per-modality probability of hiding a modality during training (default: model.modality_dropout for all).
@@ -356,11 +354,11 @@ class MultiPeptide(nn.Module):
             off += d
         return out
 
-    def forward(self, batch, use=None, skip_unused=False):
-        """use: modalities allowed to reach the prediction (ablation / deployment path). Default: all.
-        skip_unused: do not even run the encoders of modalities outside `use` (fast sequence-only inference; no z for them)."""
+    def forward(self, batch, use=None):
+        """use: the modalities that run and may reach the prediction (ablation / deployment path). Default: all.
+        Encoders outside `use` are not run, so they give no z and no expert output."""
         use = tuple(use) if use is not None else self.mods
-        active = [k for k in self.mods if (k in use or not skip_unused)]
+        active = [k for k in self.mods if k in use]
         B = batch['mask'].shape[0]
         h = {}
         for k in active:
@@ -385,13 +383,7 @@ class MultiPeptide(nn.Module):
                           for i, k in enumerate(self.mods)], 1)                                      # [B,M,D]
         w = self.expert_weights(keep)
         if self.residual:
-            # Chris residual: logit = E_seq + sum_m g[logit,m] * E_m  (no interaction MLP — other mods cannot move logits via trunk)
-            si = self.mods.index('seq')
-            logit = ex[:, si]
-            for mi, k in enumerate(self.mods):
-                if k == 'seq':
-                    continue
-                logit = logit + w[:, :, mi] * ex[:, mi]
+            logit = (w.transpose(1, 2) * ex).sum(1)          # E_seq + sum_m gain[logit,m] * E_m (no interaction MLP)
         else:
             x = self.trunk(torch.cat([a * keep[:, i:i + 1] for i, a in enumerate(hn)], -1))
             logit = self.int_head(x)

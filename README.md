@@ -14,7 +14,7 @@ sequence *and* structure, and ships a model that **needs only a sequence at pred
 
 ## Where this fits
 
-**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** residual fusion of sequence + structure + force fingerprints on the MD cohort — one pipeline under `force_modality/` (train multimodal → score `infer: sequence` and `infer: train-modalities`). See [`force_modality/README.md`](force_modality/README.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`docs/STUDY_ARCHITECTURE.md`](docs/STUDY_ARCHITECTURE.md).
+**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** residual fusion of sequence + structure + force fingerprints on the MD cohort — one pipeline under `force_modality/` (train multimodal → score `infer: sequence` and `infer: train-modalities`). See [`force_modality/README.md`](force_modality/README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 > **About the bundled demo:** `examples/demo_only_data/` holds a small demo table (section 2). It is for checking that the code runs, **not** a realistic use case - its targets (AlphaFold pLDDT, GO-derived labels) are not properties you would actually predict.
 
@@ -56,7 +56,7 @@ so later runs are fast. You need internet access for the first run only if somet
 | sequence | amino-acid sequence |
 | `structure_file` / `pdb_id` / `uniprot_id` | hints for finding the structure: a local `.pdb`/`.cif`, e.g. `1UBQ` or `1UBQ.A`, and a UniProt accession for AlphaFold DB |
 | `split` | `train` / `valid` / `test`; if absent a group-aware 80/10/10 split is made |
-| `interpro` | optional InterPro ids separated by `;` (e.g. `IPR010329;IPR011051`); with structure on, they guide the structure readout (DPFunc-style domain-guided attention). Vocabulary comes from the training split only |
+| `interpro` | optional InterPro ids separated by `;` (e.g. `IPR010329;IPR011051`); with `--set structure.domains=true` (off by default) they guide the structure readout (DPFunc-style domain-guided attention). Vocabulary comes from the training split only |
 | `group` | homology cluster (e.g. from MMseqs2) so relatives stay in one split |
 | *every other column* | a **target** to predict (or an input, see section 5) |
 
@@ -145,21 +145,24 @@ runs/default/
       test_predictions.csv          predictions for the test split
 ```
 Metrics (each target uses its own): regression - Spearman (also Pearson, R2, RMSE, MAE); binary - AUROC (AUPRC, MCC, accuracy); multiclass - macro-F1 (accuracy, majority baseline); multilabel - Fmax (AUPR).
-The headline scores are for the **deployed, structure-free path**, with 95% group-bootstrap intervals. `results.json` adds `_with_structure` (the same model when a protein's structure is used), `_only` (each modality alone),
+The headline scores are for the **deployed, structure-free path**, with 95% group-bootstrap intervals. `results.json` adds `_train_modalities` (the same model fed every modality it was trained with), `_only` (each modality alone),
 `_gates` (learned weight of each modality), `_controls` (`struct_shuffled`: every protein given another protein's structure - if the model really uses structure this must hurt; for extra inputs `without_<group>`, and for per-residue array groups `<group>_shuffled`: the group taken from another protein)
 and `_alignment` (how well sequence and structure agree in the shared space, including retrieval among length-matched candidates, which is the honest number).
 
 ## 8. How it works (short)
 
 * **Sequence side:** frozen ESM-2 (35M) residue embeddings -> a small transformer -> one vector per protein.
-* **Structure side:** a C-alpha contact graph (CA-CA < 10 A, 24 nearest) with a network over geometry only (distances, backbone angles, sequence offsets). It never sees residue letters, so matching a sequence to its structure is a real task. When the table has an `interpro` column, the pooling of the readout is also guided by the protein's InterPro domains (DPFunc-style); that is the only non-geometric input.
-* **Teacher/student training (when structure is used):** (A) the structure network (encoder and its expert head) is trained alone on your targets, then **frozen**; (B) the sequence side and the heads are trained with the frozen structure encoder as the contrastive target (its small projection head keeps training, so the target space is learned and not a random projection)
-  (a protein's sequence and structure vectors must match each other more than other proteins'; relatives are not used as negatives; batches group similar lengths so protein length cannot be used as a shortcut) and with the structure randomly hidden
-  from the head, so the structure-free path that is deployed is trained too.
-* **Prediction heads:** every modality has its own expert head, per-target gates weight the experts over the modalities a protein has, and a zero-initialised interaction term learns only the residual. This keeps a gradient flowing to every encoder
-  even when one modality (the strong frozen ESM features) already fits the training set.
+* **Structure side:** a C-alpha contact graph (CA-CA < 10 A, 24 nearest) with a network over geometry only (distances, backbone angles, sequence offsets). It never sees residue letters, so matching a sequence to its structure is a real task. With `structure.domains=true` and an `interpro` column, the pooling of the readout is also guided by the protein's InterPro domains (DPFunc-style); that is the only non-geometric input (off by default).
+* **Teacher/student training (when a teacher is listed in `train.teachers`; default `[struct]`, optionally `force`):** (A) each teacher (its encoder and expert head) is trained alone on your targets; (J) with `train.joint_epochs > 0` all modalities then train together with a contrastive loss between every pair
+  (a protein's vectors from two modalities must match each other more than other proteins'; relatives are not used as negatives; batches group similar lengths so protein length cannot be a shortcut); the non-sequence teachers are then **frozen** (their small projection heads keep training);
+  (B) the sequence side and the heads are trained on the task, with the contrastive term, and with the teachers randomly hidden from the head, so the sequence-only path that is deployed is trained too. Model selection always uses the sequence-only validation score.
+* **Prediction heads:** every modality has its own expert head. `model.head: residual` (default) predicts `E_seq + sum_m gain[term, m] * E_m`, with every gain starting at 0, so training starts from the sequence model and there is no interaction network.
+  `model.head: gated` uses per-target softmax gates over the modalities a protein has plus a zero-initialised interaction term. Both keep a gradient flowing to every encoder through the expert losses.
+* **Force fingerprints** (`--force-tsv normalized-features.tsv`): per-residue MD force channels become a third modality with the same graph network on the structure's contact graph; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## 9. Demo results (a code check - not representative of real use)
+
+> Measured with the configuration of that time (gated head, 128-wide 4-layer structure network, InterPro guide on). The defaults have since changed (residual head, 256-wide 8-layer teachers, no InterPro guide, an extra joint phase), so these numbers describe the older configuration and are not reproduced by the current defaults.
 
 > These numbers come from the demo data described in section 2, whose targets (AlphaFold pLDDT, a GO-derived flag, GO terms) are not the kind of property you would actually predict. They show that the pipeline runs and how the controls read; they are not evidence of performance on your data.
 
@@ -174,7 +177,7 @@ Measured on the full 634-protein version of the demo (the bundled one is a 157-p
   Whether structure helps on **your** targets is exactly what `_controls`, `_gates` and `_alignment` in `results.json` will tell you; do not assume it does.
 * One model per target vs one joint model: a single-seed comparison of sequence-only models on the demo favoured one model per target (0.771 vs 0.710 mean, mostly on GO terms). One seed is suggestive, not proof.
 
-## 10. Time and resources (Apple M5; proteins of median ~300 residues; measured on the full 634-protein version of the demo - the bundled one is a 157-protein sample of it - at 386 and 634 rows, larger sizes extrapolated)
+## 10. Time and resources (older, smaller configuration - the current 256-wide 8-layer teachers with gradient checkpointing take several times longer; Apple M5; proteins of median ~300 residues; measured on the full 634-protein version of the demo - the bundled one is a 157-protein sample of it - at 386 and 634 rows, larger sizes extrapolated)
 
 | model | per epoch | per 1,000 rows |
 |---|---|---|
@@ -201,7 +204,7 @@ One-off preparation: embeddings ~0.1 s per sequence; first structure lookup 0.1-
 ## 12. What is tested, and the limits
 
 * `python tests/smoke.py` (a few minutes, real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus a pure sequence model:
-  **A, sequence at inference** = the default configuration with the demo's `interpro` column (domain guide on; teacher/student training, one model per target, sequence-only prediction), and
+  **A, sequence at inference** = the default configuration (naive structure network, no InterPro guide; teacher/student training, one model per target, sequence-only prediction), and
   **B, sequence + structure at inference** = one joint model with a tabular feature group, per-residue array features (all keys, on real values, some proteins without a file) and a user `group` column, predicted on the sequence alone and with `--structure on`.
   It also checks the pLDDT filter on real AlphaFold and experimental files, input features leaving the target list, and the loud failure on a mistyped setting. It passes.
 * Structure lookup was tested against the live services: a local file, an RCSB download by `pdb_id` (1UBQ), AlphaFold DB by `uniprot_id` (P62987), the RCSB sequence search, and ESMFold.
@@ -223,6 +226,6 @@ multipeptide/          columns (detect roles) - data (table, splits, batches) - 
 tests/smoke.py         the end-to-end test
 benchmark/             run.py (train + score a benchmark table), score.py (one scorer for every method), README.md
 force_modality/        force multi-modality study (make table → run_study → scores)
-docs/STUDY_ARCHITECTURE.md
+docs/ARCHITECTURE.md        design and workflow of the force study
 examples/demo_only_data/   small demo table + structures (DEMO ONLY, see section 2)
 ```
