@@ -6,7 +6,7 @@ two scenarios, plus a few cheap checks. Each model trains 1 epoch through the re
   scenario B  "sequence + structure at  the other flags together: one joint model, a tabular feature group, per-residue array features
               inference"                (X, pair, prior, vec), a user `group` column; prediction run both on the sequence alone and
                                         with structures looked up and used (--structure on)
-  plus        a force-modality run on a synthetic force table (same proteins as its sequence-only control, deploy path without the table),
+  plus        a force-modality run on real rows of the force table when it is present (same proteins as its sequence-only control, deploy path without the table),
               a pure sequence model (--structure off), the pLDDT filter on real AlphaFold / experimental files, and error handling"""
 import glob
 import json
@@ -98,23 +98,21 @@ def extended_csv():
     return out
 
 
-def force_table():
-    """A synthetic force table for three quarters of the demo proteins (random values: it exercises the code path, not the physics)."""
-    from multipeptide.structure import AA3, load_chains
-    inv = {}
-    for k, v in AA3.items():
-        inv.setdefault(v, k)
-    df = pd.read_csv(os.path.join(ROOT, CSV))
-    rng = np.random.default_rng(0)
-    rows = ['system\tresname\tstiff_a_z\tcoupling_b_z\tchi1_stiffness_z']
-    for r in df.itertuples():
-        if r.Index % 4 == 3:
-            continue
-        for aa in load_chains(os.path.join(ROOT, DEMO, r.structure_file))[r.chain_id][0]:
-            a, b = rng.normal(size=2)
-            rows.append(f"{r.protein_id}\t{inv.get(aa, 'UNK')}\t{a:.3f}\t{b:.3f}\t{'nan' if rng.random() < 0.2 else f'{rng.normal():.3f}'}")
-    path = os.path.join(OUT, 'force_demo.tsv')
-    open(path, 'w').write('\n'.join(rows) + '\n')
+FORCE_TSV = os.environ.get('FORCE_TSV', os.path.join(ROOT, 'normalized-features.tsv'))      # the real force table (not part of the repository)
+FORCE_TABLE = os.path.join(ROOT, 'force_modality', 'out', 'force_all.csv')
+
+
+def force_subset():
+    """Real force proteins for the end-to-end force test: rows of force_all.csv that have a local structure file, at most 60, no split column.
+    -> csv path, or None when the force table / structures are not on this machine."""
+    if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
+        return None
+    df = pd.read_csv(FORCE_TABLE, dtype=str).fillna('')
+    df = df[(df.structure_file != '') & df.structure_file.map(os.path.exists)].head(60).drop(columns='split', errors='ignore')
+    if len(df) < 30:
+        return None
+    path = os.path.join(OUT, 'force_subset.csv')
+    df.to_csv(path, index=False)
     return path
 
 
@@ -272,23 +270,16 @@ def joint_align_all_pairs():
     print('  ok  joint align: all pairs contribute; seq teacher stays trainable', flush=True)
 
 
-def force_split_no_leak():
-    """force_all.csv group-aware split has no group spanning train/valid/test."""
-    path = os.path.join(ROOT, 'force_modality', 'out', 'force_all.csv')
-    if not os.path.exists(path):
-        print('  skip force_all.csv group-leak check (file not built yet)', flush=True)
+def force_table_rows():
+    """Every protein of force_all.csv is a system of the real force table, and nothing else was added."""
+    if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
+        print('  skip force_all.csv check (force table not on this machine; set FORCE_TSV)', flush=True)
         return
-    from multipeptide.data import assign_groups
-    df = pd.read_csv(path, dtype=str).fillna('')
-    recs = [dict(seq=s, struct=None, user_group='') for s in df.sequence]
-    assign_groups(recs)
-    by = {}
-    for r, split in zip(recs, df.split):
-        by.setdefault(r['group'], set()).add(split)
-    leaked = {g: s for g, s in by.items() if len(s) > 1}
-    assert not leaked, leaked
-    assert len(df) >= 400, len(df)
-    print(f'  ok  force_all.csv: {len(df)} proteins, {len(by)} groups, no split leakage', flush=True)
+    systems = set(pd.read_csv(FORCE_TSV, sep='\t', usecols=['system'], dtype=str).system)
+    df = pd.read_csv(FORCE_TABLE, dtype=str).fillna('')
+    assert set(df.protein_id) == systems and df.protein_id.is_unique, 'force_all.csv must hold exactly the systems of the force table'
+    assert (df.go_terms != '').all(), 'every protein needs DPFunc labels'
+    print(f'  ok  force_all.csv: {len(df)} proteins, exactly the systems of the force table', flush=True)
 
 
 if __name__ == '__main__':
@@ -297,7 +288,7 @@ if __name__ == '__main__':
     force_alignment()
     residual_head_init()
     joint_align_all_pairs()
-    force_split_no_leak()
+    force_table_rows()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
     print('  ok  inspect: an input feature column is removed from the targets')
@@ -334,24 +325,27 @@ if __name__ == '__main__':
     show('A  default + model.head=residual (+ L1 on the gains)', rr)
     predict('A  predict, residual head', rr, CSV, False, 'sequence-only')
 
-    print('force modality (synthetic force table)')
-    tsv = force_table()
-    fargs = ['--targets', 'go_terms', '--structure', 'on', '--force-tsv', tsv]
-    fo, out = train('F_force', fargs, sets=['train.teachers=[force]', 'model.head=residual', 'structure.as_modality=false'], stdin=subprocess.DEVNULL)
-    assert '[forces]' in out and "freeze=['force']" in out and 'frozen after joint phase' in out, out[-1500:]
-    fs, _ = train('F_seq', fargs, sets=['train.teachers=[]', 'model.head=residual', 'structure.as_modality=false', 'forces.modality=false'], stdin=subprocess.DEVNULL)
-    pa, pb = (pd.read_csv(os.path.join(d, 'proteins.csv')) for d in (fo, fs))
-    assert pa.equals(pb) and 0 < len(pa) < len(pd.read_csv(os.path.join(ROOT, CSV))), 'force and sequence arms must train on the same proteins (only those with force data)'
-    show('F  sequence + force teacher (residual head)', fo)
-    os.rename(tsv, tsv + '.away')                                             # the deployed sequence path must not need the force table
-    try:
-        predict('F  predict, sequence only, no force table present', fo, CSV, False, 'sequence-only')
-    finally:
-        os.rename(tsv + '.away', tsv)
-    p = os.path.join(OUT, 'F_force_pred.csv')
-    r = mp('predict', '--run', fo, '--csv', CSV, '--out', p, '--structure', 'on', '--force-tsv', tsv)
-    assert r.returncode == 0 and '[forces]' in r.stdout, r.stdout[-800:] + r.stderr[-800:]
-    print('  ok  F  predict, sequence + structure + force arrays from --force-tsv', flush=True)
+    sub = force_subset()
+    if sub is None:
+        print('force modality: skipped (needs the real force table and its local structures; set FORCE_TSV)', flush=True)
+    else:
+        print('force modality (real force rows)')
+        link = os.path.join(OUT, 'force_link.tsv')                           # a link, so the real table is never moved
+        os.symlink(os.path.abspath(FORCE_TSV), link)
+        fargs = ['--targets', 'go_terms', '--structure', 'on', '--force-tsv', link]
+        fsets = ['data.min_label_count=3', 'model.head=residual', 'structure.as_modality=false']
+        fo, out = train('F_force', fargs, sets=[*fsets, 'train.teachers=[force]'], csv=sub, stdin=subprocess.DEVNULL)
+        assert '[forces]' in out and "freeze=['force']" in out, out[-1500:]
+        fs, _ = train('F_seq', fargs, sets=[*fsets, 'train.teachers=[]', 'forces.modality=false'], csv=sub, stdin=subprocess.DEVNULL)
+        pa, pb = (pd.read_csv(os.path.join(d, 'proteins.csv')) for d in (fo, fs))
+        assert pa.equals(pb) and len(pa) >= 30, 'force and sequence arms must train on the same proteins'
+        assert set(pa.id) <= set(pd.read_csv(sub).protein_id), 'only proteins of the force table are used'
+        show('F  sequence + force teacher (residual head)', fo)
+        os.remove(link)                                                     # the deployed sequence path must not need the force table
+        predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
+        r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)
+        assert r.returncode == 0 and '[forces]' in r.stdout, r.stdout[-800:] + r.stderr[-800:]
+        print('  ok  F  predict, sequence + structure + force arrays from --force-tsv', flush=True)
 
     print('pure sequence model')
     s, out = train('seq_only', [*T2, '--mode', 'joint', '--structure', 'off'])

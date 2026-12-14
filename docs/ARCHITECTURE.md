@@ -8,9 +8,12 @@ The design rule: **the sequence model is what gets deployed**; structure and for
 ## 1. Data
 
 1. `normalized-features.tsv`: one row per simulated residue; `system` is the protein id; the channels are the class-normalised `*_z` features (stiffness, coupling, chi, kurtosis, ...; virial columns are consistency checks, never channels).
-2. `force_modality/make_force_benchmark.py` joins those systems to sequences and GO-MF labels (only the three GO root terms removed) and makes a group-aware 80/10/10 split with no curation filters: `force_modality/out/force_all.csv`.
+2. `force_modality/make_force_benchmark.py` joins those systems to sequences and GO molecular-function labels taken from DPFunc's own benchmark manifest (only the three GO root terms removed), with no curation filters: `force_modality/out/force_all.csv`. Every row is a system of the force table; nothing is added or simulated, and the table carries no split.
 3. Structures come from a local file, then the PDB, then AlphaFold DB. The study sets `structure.min_plddt=0` so no model is filtered away.
 4. `multipeptide/forces.py` aligns each MD residue string to the structure's C-alpha sequence. Truncated tails and unmatched residues are masked, chi NaNs become 0 plus a missing flag, and a protein needs `forces.min_coverage` of its residues covered.
+5. **Usable proteins and the split.** Only the proteins with a structure and enough force coverage are kept (this can be fewer than the systems in the table). Those are then split group-aware 80/10/10 (seed 0; relatives by shared PDB entry or 4-mer similarity stay together), so the split covers exactly the proteins that are used. The number kept is printed by the study (`[study] N proteins ...`) and listed in each run's `proteins.csv`.
+
+Labels, the GO vocabulary (terms seen in at least `--min-count` training proteins) and the metrics (protein-centric Fmax and AUPR, as in CAFA and DPFunc) are the same as in the DPFunc benchmark of `benchmark/`, so numbers are produced by the same scorer.
 
 ## 2. Encoders
 
@@ -49,7 +52,7 @@ The study turns phase J and the contrastive term off in every variant (`joint_ep
 
 ## 5. Variants
 
-One protein set, one split, one scorer. Every variant is trained with the force table, so `forces.require` keeps exactly the proteins that have a structure and enough force coverage, and all variants train and validate on the same proteins (variants where force is not a modality use the table only to choose them). Each run writes `proteins.csv` (id, split, group), and `run_study.py` stops if two variants differ. The test table contains every test protein; a sequence-only or structure-only prediction does not need force data.
+One protein set, one split, one scorer. Every variant is trained with the force table, so `forces.require` keeps exactly the usable proteins and all variants train, validate and test on the same ones (variants where force is not a modality use the table only to choose them). Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split. A sequence-only or structure-only prediction does not need force data.
 
 | Variant | Trained with | Head | Question |
 |---|---|---|---|

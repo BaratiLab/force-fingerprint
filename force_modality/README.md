@@ -4,8 +4,8 @@ Design, variants, phases and how to read the score table: [`docs/ARCHITECTURE.md
 
 | File | Role |
 |---|---|
-| `make_force_benchmark.py` | force TSV + manifest + sequences -> `out/force_all.csv` (group-aware 80/10/10, no InterPro) |
-| `run_study.py` / `run_study.sh` | train every variant -> predict (sequence only, training modalities) -> score -> ceilings -> gains |
+| `make_force_benchmark.py` | force TSV + DPFunc manifest + sequences -> `out/force_all.csv`: exactly the force table's proteins, DPFunc labels, no split |
+| `run_study.py` / `run_study.sh` | train every variant on the usable proteins (split after filtering) -> shared split and scoring table -> predict (sequence only, training modalities) -> score -> ceilings -> gains |
 | `analyze_modalities.py` | score each modality alone from the trained checkpoints |
 | `export_gains.py` | residual gain of every GO term |
 

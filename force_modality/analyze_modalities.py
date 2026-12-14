@@ -8,7 +8,6 @@ For every trained run under --runs, dump inference paths and score them:
   infer: all train modalities
 
   python force_modality/analyze_modalities.py \
-      --table force_modality/out/force_all.csv \
       --tsv normalized-features.tsv \
       --runs runs/study \
       --out runs/study/modality_analysis
@@ -89,7 +88,6 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--table', required=True)
     ap.add_argument('--tsv', default='normalized-features.tsv')
     ap.add_argument('--runs', default='runs/study')
     ap.add_argument('--out', default='runs/study/modality_analysis')
@@ -101,12 +99,8 @@ def main():
 
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    df = pd.read_csv(a.table, dtype=str).fillna('')
-    test_csv = os.path.join(out, 'test_proteins.csv')
-    table_used = os.path.join(out, 'table_used.csv')
-    if not a.dry_run:
-        df[df.split == 'test'].to_csv(test_csv, index=False)
-        df.to_csv(table_used, index=False)
+    test_csv, table_used = (os.path.abspath(os.path.join(a.runs, f)) for f in ('test_proteins.csv', 'table_used.csv'))     # written by run_study.py
+    assert os.path.exists(test_csv) and os.path.exists(table_used), f'{a.runs}: run run_study.py first (it writes the shared split)'
 
     preds = {}
     for name in [v for v in a.variants.split(',') if v]:

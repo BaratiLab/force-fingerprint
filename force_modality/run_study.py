@@ -1,11 +1,16 @@
-"""End-to-end force multi-modality study (single pipeline).
+"""End-to-end force multi-modality study (one linear pipeline).
+
+Data: exactly the proteins of the force table (every row of --table is a `system` of --tsv; labels are DPFunc's molecular-function
+annotations). The table's own split column is ignored: the proteins that are usable (a structure and enough force coverage) are split
+group-aware 80/10/10 by the training code, and every variant sees the same proteins and splits.
 
 Flow
-  1. Train each variant on the force-protein table (naive CA GNN, no InterPro).
-  2. For every trained checkpoint, score **two inference modes**:
-       infer=sequence     — drop structure/force at prediction (deploy path)
-       infer=<train mods> — feed the same modalities used in training
-  3. Write Fmax/AUPR tables, modality-alone ceilings, and residual gains.
+  1. Train each variant (naive CA GNN, no InterPro) on the force proteins.
+  2. Check that all variants trained on the same proteins; write the scoring table and the test proteins from that split.
+  3. For every trained checkpoint, predict twice:
+       infer=sequence     - drop structure/force at prediction (deploy path)
+       infer=<train mods> - feed the same modalities used in training
+  4. Score (Fmax / AUPR, DPFunc-style protein-centric), then modality-alone ceilings and residual gains.
 
 Variants (residual by default; ceilings use a gated head)
   seq                 train sequence only
@@ -84,105 +89,96 @@ def run(cmd, dry):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--table', required=True)
-    ap.add_argument('--tsv', required=True)
+    ap.add_argument('--table', required=True, help='benchmark table of the force proteins (make_force_benchmark.py); its split column is ignored')
+    ap.add_argument('--tsv', required=True, help='normalized-features.tsv (force fingerprints)')
     ap.add_argument('--out', default='runs/study')
     ap.add_argument('--min-count', type=int, default=10)
     ap.add_argument('--variants', default=DEFAULT_VARIANTS)
     ap.add_argument('--set', nargs='*', default=[])
-    ap.add_argument('--skip-train', action='store_true')
+    ap.add_argument('--skip-train', action='store_true', help='reuse trained variants that already exist')
     ap.add_argument('--skip-analyze', action='store_true')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
-    out, py, tsv = os.path.abspath(a.out), sys.executable, os.path.abspath(a.tsv)
+    out, py, tsv, dry = os.path.abspath(a.out), sys.executable, os.path.abspath(a.tsv), a.dry_run
+    names = [v for v in a.variants.split(',') if v]
+    unknown = [n for n in names if n not in VARIANTS]
+    assert not unknown, f'unknown variants {unknown}; choose from {list(VARIANTS)}'
     os.makedirs(out, exist_ok=True)
     sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={out}/cache', *COMMON, *a.set]
-    common = ['--csv', os.path.abspath(a.table), '--targets', f'{TARGET}:multilabel', '--mode', 'per_target']
-    test_csv = test_csv_for(a, out, a.dry_run)
-    preds = {}
+    table_in = os.path.join(out, 'table_input.csv')
+    if not dry:
+        pd.read_csv(a.table, dtype=str).fillna('').drop(columns='split', errors='ignore').to_csv(table_in, index=False)
+    common = ['--csv', table_in, '--targets', f'{TARGET}:multilabel', '--mode', 'per_target']
 
-    for name in [v for v in a.variants.split(',') if v]:
-        assert name in VARIANTS, f'unknown {name!r}; choose from {list(VARIANTS)}'
+    # 1. train
+    for name in names:
+        d = os.path.join(out, name)
+        if not (a.skip_train and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
+            run([py, 'mp.py', 'train', *common, '--structure', 'on', '--force-tsv', tsv, '--out', d, '--set', *sets, *VARIANTS[name][1]], dry)
+
+    # 2. one protein set and split for everything that follows
+    table_used, test_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'test_proteins.csv')
+    if not dry:
+        write_scoring_tables(out, names, table_in, table_used, test_csv)
+
+    # 3. predict: sequence only, and the modalities the variant was trained with
+    preds = {}
+    for name in names:
         train_mods, extra = VARIANTS[name]
         needs_force = 'forces.modality=false' not in extra            # force is one of this variant's modalities
         d = os.path.join(out, name)
-        if not a.skip_train and not (os.path.isdir(d) and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
-            run([py, 'mp.py', 'train', *common, '--structure', 'on', '--force-tsv', tsv, '--out', d, '--set', *sets, *extra], a.dry_run)
-
-        # Inference A: sequence only (deploy path). Always scored.
-        lab_seq = score_label(name, train_mods, 'sequence')
-        stem_seq = os.path.join(out, f'pred_{name}_seq')
-        preds[lab_seq] = f'{stem_seq}_{TARGET}_probs.npz'
-        if not os.path.exists(preds[lab_seq]) and not a.dry_run:
+        lab = score_label(name, train_mods, 'sequence')
+        preds[lab] = os.path.join(out, f'pred_{name}_seq_{TARGET}_probs.npz')
+        if not os.path.exists(preds[lab]):
             run([py, 'mp.py', 'predict', '--run', d, '--csv', test_csv, '--structure', 'off',
-                 '--out', stem_seq + '.csv', '--set', *sets, *extra], a.dry_run)
-
-        # Inference B: feed train-time inputs (skip when identical to A).
-        # For residual arms this is the train modality set; for gated ceilings it is
-        # "train_inputs" (coords/force available — true modality-alone scores are in modality_analysis/).
+                 '--out', os.path.join(out, f'pred_{name}_seq.csv'), '--set', *sets, *extra], dry)
         if name == 'seq':
             continue
-        infer_full = train_mods if name.startswith('res_') else 'train_inputs'
-        lab_full = score_label(name, train_mods, infer_full)
-        stem_full = os.path.join(out, f'pred_{name}_full')
-        preds[lab_full] = f'{stem_full}_{TARGET}_probs.npz'
-        if not os.path.exists(preds[lab_full]) and not a.dry_run:
-            pcmd = [py, 'mp.py', 'predict', '--run', d, '--csv', test_csv, '--structure', 'on', '--out', stem_full + '.csv', '--set', *sets, *extra]
-            run(pcmd + (['--force-tsv', tsv] if needs_force else []), a.dry_run)
+        # residual arms: the training modalities; gated ceilings: "train_inputs" (the true modality-alone scores are in modality_analysis/)
+        lab = score_label(name, train_mods, train_mods if name.startswith('res_') else 'train_inputs')
+        preds[lab] = os.path.join(out, f'pred_{name}_full_{TARGET}_probs.npz')
+        if not os.path.exists(preds[lab]):
+            cmd = [py, 'mp.py', 'predict', '--run', d, '--csv', test_csv, '--structure', 'on',
+                   '--out', os.path.join(out, f'pred_{name}_full.csv'), '--set', *sets, *extra]
+            run(cmd + (['--force-tsv', tsv] if needs_force else []), dry)
 
-    if not a.dry_run:
-        check_same_proteins(out, [v for v in a.variants.split(',') if v])
-
-    cmd = [py, 'benchmark/score.py', '--table', os.path.join(out, 'table_used.csv'),
-           '--min-count', str(a.min_count), '--out', os.path.join(out, 'scores')]
+    # 4. score, ceilings, gains
+    cmd = [py, 'benchmark/score.py', '--table', table_used, '--min-count', str(a.min_count), '--out', os.path.join(out, 'scores')]
     for k, v in preds.items():
         cmd += ['--pred', f'{k}={v}']
-    run(cmd, a.dry_run)
-
-    if not a.skip_analyze and not a.dry_run:
-        run([py, 'force_modality/analyze_modalities.py', '--table', os.path.abspath(a.table),
-             '--tsv', os.path.abspath(a.tsv), '--runs', out, '--out', os.path.join(out, 'modality_analysis'),
-             '--cache-dir', f'{out}/cache', '--variants', a.variants], False)
-        run([py, 'force_modality/export_gains.py', '--runs', out, '--out', os.path.join(out, 'gains'),
-             '--variants', a.variants], False)
-
-    # Canonical copies for the study folder
-    if not a.dry_run:
-        dest = os.path.join(ROOT, 'force_modality', 'out')
-        os.makedirs(dest, exist_ok=True)
-        for src, name in (
-            (os.path.join(out, 'scores.md'), 'scores.md'),
-            (os.path.join(out, 'scores.csv'), 'scores.csv'),
-            (os.path.join(out, 'modality_analysis', 'scores.md'), 'modality_ceilings.md'),
-            (os.path.join(out, 'gains', 'gains_top15.csv'), 'gains_top15.csv'),
-        ):
-            if os.path.exists(src):
-                shutil.copy2(src, os.path.join(dest, name))
+    run(cmd, dry)
+    if dry or a.skip_analyze:
+        return
+    run([py, 'force_modality/analyze_modalities.py', '--tsv', tsv, '--runs', out, '--out', os.path.join(out, 'modality_analysis'),
+         '--cache-dir', f'{out}/cache', '--variants', a.variants], False)
+    run([py, 'force_modality/export_gains.py', '--runs', out, '--out', os.path.join(out, 'gains'), '--variants', a.variants], False)
+    dest = os.path.join(ROOT, 'force_modality', 'out')                     # copies of the main tables
+    os.makedirs(dest, exist_ok=True)
+    for src, name in ((os.path.join(out, 'scores.md'), 'scores.md'), (os.path.join(out, 'scores.csv'), 'scores.csv'),
+                      (os.path.join(out, 'modality_analysis', 'scores.md'), 'modality_ceilings.md'),
+                      (os.path.join(out, 'gains', 'gains_top15.csv'), 'gains_top15.csv')):
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(dest, name))
 
 
-def check_same_proteins(out, names):
-    """All variants must have been trained and validated on the same proteins, or their scores are not comparable."""
-    sets = {}
+def write_scoring_tables(out, names, table_in, table_used, test_csv):
+    """All variants must have trained and validated on the same proteins, or their scores are not comparable. The shared split (proteins.csv)
+    becomes the scoring table (the proteins that were used, with their split) and the list of test proteins to predict."""
+    runs = {}
     for n in names:
         p = os.path.join(out, n, 'proteins.csv')
-        if os.path.exists(p):
-            df = pd.read_csv(p, dtype=str)
-            sets[n] = frozenset(zip(df.id, df.split))
-        else:
-            print(f'[study] WARNING: {p} missing (run trained before proteins.csv existed): protein sets not compared for {n}', flush=True)
-    if len({*sets.values()}) > 1:
-        sizes = {n: len(v) for n, v in sets.items()}
-        raise SystemExit(f'variants were trained on different protein sets {sizes}: scores are not comparable. Retrain with the same settings.')
-    print(f'[study] all {len(sets)} variants share the same {len(next(iter(sets.values()))) if sets else 0} proteins and splits', flush=True)
-
-
-def test_csv_for(a, out, dry):
-    p = os.path.join(out, 'test_proteins.csv')
-    if not dry and not os.path.exists(p):
-        df = pd.read_csv(a.table, dtype=str).fillna('')
-        df[df.split == 'test'].to_csv(p, index=False)
-        df.to_csv(os.path.join(out, 'table_used.csv'), index=False)
-    return p
+        assert os.path.exists(p), f'{p} is missing: train variant {n!r} first'
+        df = pd.read_csv(p, dtype=str)
+        runs[n] = df.set_index('id').split.to_dict()
+    if any(r != next(iter(runs.values())) for r in runs.values()):
+        raise SystemExit(f'variants were trained on different proteins {({n: len(r) for n, r in runs.items()})}: scores are not comparable. Retrain them with the same settings.')
+    split = next(iter(runs.values()))
+    table = pd.read_csv(table_in, dtype=str).fillna('')
+    table = table[table.protein_id.isin(split)].assign(split=lambda t: t.protein_id.map(split))
+    table.to_csv(table_used, index=False)
+    table[table.split == 'test'].to_csv(test_csv, index=False)
+    print(f'[study] {len(table)} proteins ({len(pd.read_csv(table_in))} in the force table), shared by all {len(names)} variants: '
+          f'{table.split.value_counts().to_dict()}', flush=True)
 
 
 if __name__ == '__main__':
