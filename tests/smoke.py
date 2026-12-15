@@ -1,5 +1,5 @@
 """End-to-end smoke test on the demo data (real proteins and structure files; its targets are only for exercising the code; no network, no mock data): every supported option is exercised by one of
-two scenarios, plus a few cheap checks. Each model trains 1 epoch through the real command line.  Run:  python tests/smoke.py  (about 10 minutes)
+two scenarios, plus a few cheap checks. Each model trains 1 epoch through the real command line.  Run:  python tests/smoke.py  (about 12 minutes)
 
   scenario A  "sequence at inference"   the DEFAULT configuration (naive structure graph network, no InterPro guide): frozen structure teacher -> sequence student, one model per target
                                         (chosen automatically because --mode is omitted), prediction on the sequence alone
@@ -283,6 +283,23 @@ def split_independent_of_seed():
     print('  ok  split depends on data.split_seed only (training seeds share their test proteins)', flush=True)
 
 
+def study_variants():
+    """The study's commands, from a dry run: the main test (three inputs, contrastive + residual) is first and keeps the contrastive term and phase J;
+    the residual-only ablations switch both off; every variant is in the comparison."""
+    from force_modality.run_study import ARMS, MAIN, VARIANTS
+    r = subprocess.run([sys.executable, 'force_modality/run_study.py', '--table', 'unused.csv', '--tsv', 'unused.tsv', '--out', os.path.join(OUT, 'study_dry'),
+                        '--seeds', '0', '--dry-run'], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    cmds = [l for l in r.stdout.splitlines() if l.startswith('$ ') and ' mp.py train ' in l]
+    assert len(cmds) == len(ARMS) and ARMS[0] == MAIN, 'one training command per arm, main test first'
+    for name, cmd in zip(ARMS, cmds):
+        off = 'loss.lambda_align=0' in cmd and 'train.joint_epochs=0' in cmd
+        assert off != VARIANTS[name][3], f'{name}: contrastive must be {"on" if VARIANTS[name][3] else "off"}'
+        assert 'model.head=residual' in cmd, f'{name}: every variant uses the residual head'
+    assert 'train.teachers=[struct,force]' in cmds[0] and 'loss.lambda_align=0' not in cmds[0], 'main test: both teachers, contrastive on'
+    print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, one-input or sequence-only', flush=True)
+
+
 def force_table_rows():
     """Every protein of force_all.csv is a system of the real force table, and nothing else was added."""
     if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
@@ -303,6 +320,7 @@ if __name__ == '__main__':
     residual_head_init()
     joint_align_all_pairs()
     force_table_rows()
+    study_variants()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
     print('  ok  inspect: an input feature column is removed from the targets')
@@ -355,6 +373,12 @@ if __name__ == '__main__':
         assert pa.equals(pb) and len(pa) >= 30, 'force and sequence arms must train on the same proteins'
         assert set(pa.id) <= set(pd.read_csv(sub).protein_id), 'only proteins of the force table are used'
         show('F  sequence + force teacher (residual head)', fo)
+        f3, out = train('F_three', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]',
+                                                'structure.as_modality=true', 'loss.lambda_align=1.0', 'train.joint_epochs=1'], csv=sub, stdin=subprocess.DEVNULL)
+        joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
+        assert joint and all(m in joint[0] for m in ('seq', 'struct', 'force')), 'three-input contrastive: phase J must align seq, struct and force\n' + out[-1500:]
+        assert "freeze=['struct', 'force']" in out and 'teacher weights identical after phase B (frozen)' in out, out[-1500:]
+        show('F  sequence + structure + force, contrastive (3 pairs) + residual', f3)
         os.remove(link)                                                     # the deployed sequence path must not need the force table
         predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
         r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)

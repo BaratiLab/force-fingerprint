@@ -1,16 +1,15 @@
-"""Does force add anything beyond sequence and structure? Paired comparison of the four arms on the same test proteins.
+"""Does force add anything beyond sequence and structure? Paired comparison of the arms on the same test proteins.
 
-Arms, each given every modality it was trained with at inference (the inputs come from analyze_modalities.py):
-  sequence                 seq              [infer: sequence]
-  sequence+structure       res_struct       [infer: sequence+structure]
-  sequence+force           res_force        [infer: sequence+force]
-  sequence+structure+force res_struct_force [infer: sequence+structure+force]
+Main test: sequence+structure+force with contrastive alignment and the residual head together (`cr_struct_force`). The other arms are its ablations:
+remove the contrastive term (`res_struct_force`), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq`), plus the
+residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models (the frozen teachers of the main test scored alone, without sequence). Each arm is given every modality it was trained with at inference (the inputs come from
+analyze_modalities.py). Arms whose runs are missing are left out.
 
 For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the
 split was made), both arms are scored on the same resample, and the difference of the metric is recorded: a paired bootstrap. The
 interval of a seed is the 2.5-97.5 percentile of its differences. The seed average uses the same resamples for every seed, so its interval
 is the percentile interval of the seed-averaged difference. A gain (or a loss) is stated only when that interval excludes zero.
-The key comparison is structure+force against structure alone.
+The key comparison is the full model against the same model without force (`cr_struct_force` against `cr_struct`).
 
   python force_modality/compare_arms.py --runs runs/study --seeds 0 1 2 --out runs/study/comparison
 """
@@ -28,13 +27,25 @@ sys.path.insert(0, ROOT)
 from benchmark.score import read_predictions, split_terms, vocabulary  # noqa: E402
 from multipeptide.targets import metrics  # noqa: E402
 
-ARMS = {'sequence': ('seq', 'sequence'),
-        'sequence+structure': ('res_struct', 'sequence+structure'),
-        'sequence+force': ('res_force', 'sequence+force'),
-        'sequence+structure+force': ('res_struct_force', 'sequence+structure+force')}
-# (arm, reference); the first is the key comparison
-PAIRS = [('sequence+structure+force', 'sequence+structure'), ('sequence+force', 'sequence'), ('sequence+structure', 'sequence'),
-         ('sequence+structure+force', 'sequence'), ('sequence+structure+force', 'sequence+force')]
+ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+structure+force'),
+        'seq+struct+force, residual': ('res_struct_force', 'sequence+structure+force'),
+        'seq+struct, contrastive+residual': ('cr_struct', 'sequence+structure'),
+        'seq+force, contrastive+residual': ('cr_force', 'sequence+force'),
+        'seq+struct, residual': ('res_struct', 'sequence+structure'),
+        'seq+force, residual': ('res_force', 'sequence+force'),
+        'sequence': ('seq', 'sequence'),
+        # the frozen teachers of the main test scored alone (inference subsets of the same trained model; no sequence)
+        'structure only': ('cr_struct_force', 'structure'),
+        'force only': ('cr_struct_force', 'force')}
+MAIN = 'seq+struct+force, contrastive+residual'
+# (arm, reference); the first two are the main test (the full model against force removed, and against sequence only), then the ablations
+PAIRS = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
+         (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+force, contrastive+residual'),
+         ('seq+struct, contrastive+residual', 'sequence'), ('seq+force, contrastive+residual', 'sequence'),
+         ('seq+struct, contrastive+residual', 'seq+struct, residual'), ('seq+force, contrastive+residual', 'seq+force, residual'),
+         ('seq+struct+force, residual', 'seq+struct, residual'), ('seq+struct+force, residual', 'sequence'),
+         ('seq+force, residual', 'sequence'), ('seq+struct, residual', 'sequence'),
+         (MAIN, 'structure only'), (MAIN, 'force only'), ('sequence', 'structure only'), ('sequence', 'force only')]
 METRICS = ('fmax', 'aupr_micro')
 
 
@@ -56,8 +67,12 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
+    arms_in = {k: v for k, v in ARMS.items() if all(os.path.exists(npz(os.path.join(a.runs, f'seed{s}'), v[0], v[1])) for s in a.seeds)}
+    assert 'sequence' in arms_in and MAIN in arms_in, f'the main test and the sequence baseline need trained, scored runs in {a.runs}'
+    print('arms:', list(arms_in), '| left out (no scored runs):', [k for k in ARMS if k not in arms_in] or 'none')
+    pairs = [(x, y) for x, y in PAIRS if x in arms_in and y in arms_in]
     table = pd.read_csv(os.path.join(a.runs, 'table_used.csv'), dtype=str).fillna('')
-    group = pd.read_csv(os.path.join(a.runs, f'seed{a.seeds[0]}', ARMS['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict()
+    group = pd.read_csv(os.path.join(a.runs, f'seed{a.seeds[0]}', arms_in['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict()
     terms = vocabulary(table, a.min_count)
     index = {t: i for i, t in enumerate(terms)}
     test = table[table.split == 'test'].set_index('protein_id')
@@ -72,7 +87,7 @@ def main():
 
     probs = {}                                                       # (seed, arm) -> [n, terms]
     for s in a.seeds:
-        for arm, (variant, infer) in ARMS.items():
+        for arm, (variant, infer) in arms_in.items():
             pred = read_predictions(npz(os.path.join(a.runs, f'seed{s}'), variant, infer), terms)
             assert all(i in pred for i in ids), f'seed {s} {arm}: missing test proteins'
             probs[s, arm] = np.stack([pred[i] for i in ids])
@@ -89,7 +104,7 @@ def main():
 
     arm_rows = []
     for s in a.seeds:
-        for arm in ARMS:
+        for arm in arms_in:
             full = metrics('multilabel', y, probs[s, arm])
             arm_rows.append(dict(seed=s, arm=arm, n_proteins=len(ids), **{m: full[m] for m in METRICS}))
     arms = pd.DataFrame(arm_rows)
@@ -97,8 +112,8 @@ def main():
 
     rows = []
     for m in METRICS:
-        boot = {(s, arm): np.array([stat(arm, s, ix, m) for ix in draws]) for s in a.seeds for arm in ARMS}
-        for arm, ref in PAIRS:
+        boot = {(s, arm): np.array([stat(arm, s, ix, m) for ix in draws]) for s in a.seeds for arm in arms_in}
+        for arm, ref in pairs:
             per = np.stack([boot[s, arm] - boot[s, ref] for s in a.seeds])          # [seed, boot]
             point = [arms[(arms.seed == s) & (arms.arm == arm)][m].item() - arms[(arms.seed == s) & (arms.arm == ref)][m].item() for s in a.seeds]
             for s, d, b in zip(a.seeds, point, per):
@@ -111,7 +126,7 @@ def main():
     res = pd.DataFrame(rows)
     res.to_csv(os.path.join(a.out, 'comparison.csv'), index=False)
 
-    mean = arms.groupby('arm')[list(METRICS)].agg(['mean', 'std']).round(3)
+    mean = arms.groupby('arm', sort=False)[list(METRICS)].agg(['mean', 'std']).round(3)
     summ = res[res.seed.str.startswith('mean')].drop(columns='seed').round(3)
     with open(os.path.join(a.out, 'comparison.md'), 'w') as f:
         f.write(f'{len(ids)} test proteins, {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')

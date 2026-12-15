@@ -4,14 +4,23 @@ Data: exactly the proteins of the force table (every row of --table is a `system
 annotations), with no filtering. The table's own split column is ignored: the proteins are split group-aware 80/10/10 by the training
 code, and every variant sees the same proteins and splits. Structures: local files, then AlphaFold DB.
 
+Main test: sequence + structure + force with contrastive alignment AND the residual head together (cr_struct_force). Every other variant is an
+ablation of it (remove contrastive, remove force, remove structure, remove both).
+
 Models (every one trained with the sizes of config.yaml; the graph networks of structure and force are 256 wide, 8 layers)
-  seq               sequence only                          (no structure, no force)
-  res_struct        sequence + structure                   residual head
-  res_force         sequence + force                       residual head
-  res_struct_force  sequence + structure + force           residual head
-  res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group (optional, via --variants)
-There is no separate structure-only or force-only training: a teacher is first trained alone on the targets and then frozen, and that
-frozen teacher scored alone is the structure-only / force-only model.
+  main        cr_struct_force   sequence + structure + force   contrastive (all 3 pairs) + residual head
+  ablations   res_struct_force  sequence + structure + force   residual head only            (removes the contrastive term)
+              cr_struct         sequence + structure           contrastive + residual         (removes force)
+              cr_force          sequence + force               contrastive + residual         (removes structure)
+              res_struct        sequence + structure           residual head only
+              res_force         sequence + force               residual head only
+              seq               sequence only                  (removes structure and force)
+  optional    res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only (--variants)
+"Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
+embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
+There is no separate structure-only or force-only training: a teacher is first trained alone on the targets and then frozen (residual-only
+variants), or trained alone and then co-adapted in phase J before it is frozen (contrastive variants); that frozen teacher scored alone is the
+structure-only / force-only model.
 
 Flow
   1. Train every variant for every seed (--seeds, default 0 1 2) on the same proteins and the same split (data.split_seed, independent
@@ -19,7 +28,7 @@ Flow
   2. Check that all variants and seeds share proteins and split; write the scoring table and the test proteins (any dropped protein is listed).
   3. Score every variant on every subset of its modalities as inference input (analyze_modalities.py): sequence, structure, force,
      sequence+structure, ... Fmax / AUPR, DPFunc-style protein-centric.
-  4. Export the learned residual gains; compare the four arms with a paired bootstrap on the same test proteins (compare_arms.py).
+  4. Export the learned residual gains; compare the arms with a paired bootstrap on the same test proteins, main test first (compare_arms.py).
 
   python force_modality/run_study.py \
       --table force_modality/out/force_all.csv \
@@ -35,38 +44,60 @@ import subprocess
 import sys
 
 import pandas as pd
+import yaml
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 TARGET = 'go_terms'
 
 # Settings shared by every variant (model sizes and training schedule are those of config.yaml). Nothing filters proteins: structures come from
 # the local files and AlphaFold DB (any pLDDT, any coverage), and `forces.require=false` keeps proteins whose force array cannot be built
-# (their force input is masked), so every variant sees all proteins of the table. No contrastive term and no joint phase: a teacher reaches
-# the sequence path only through the task loss and the residual gains.
+# (their force input is masked), so every variant sees all proteins of the table.
 COMMON = [
     'data.min_label_count=10',
     'structure.domains=false',
     'structure.sources=[file,alphafold]', 'structure.min_plddt=0', 'structure.min_coverage=0',
     'forces.require=false', 'forces.min_coverage=0',
     'model.head=residual', 'loss.gain_l1=0.001', 'train.teacher_dropout=0.5',
-    'train.joint_epochs=0', 'loss.lambda_align=0',
 ]
+# Contrastive variants keep phase J and the alignment term of config.yaml (run() checks that they are on); residual-only variants switch both
+# off, so a teacher reaches the sequence path only through the task loss and the residual gains.
+NO_CONTRASTIVE = ['train.joint_epochs=0', 'loss.lambda_align=0']
 STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
 FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
+BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
 
-# name -> (structure flag of `mp.py train`, uses the force table, extra --set)
+# name -> (structure flag of `mp.py train`, uses the force table, extra --set, contrastive)
 VARIANTS = {
-    'seq':                 ('off', False, ['train.teachers=[]']),
-    'res_struct':          ('on', False, STRUCT),
-    'res_force':           ('on', True, FORCE),
-    'res_struct_force':    ('on', True, ['train.teachers=[struct,force]', 'structure.as_modality=true']),
-    'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]']),
-    'res_force_coupling':  ('on', True, [*FORCE, 'forces.groups=[coupling]']),
-    'res_force_chi':       ('on', True, [*FORCE, 'forces.groups=[chi]']),
+    'cr_struct_force':     ('on', True, BOTH, True),                           # MAIN TEST
+    'res_struct_force':    ('on', True, BOTH, False),
+    'cr_struct':           ('on', False, STRUCT, True),
+    'cr_force':            ('on', True, FORCE, True),
+    'res_struct':          ('on', False, STRUCT, False),
+    'res_force':           ('on', True, FORCE, False),
+    'seq':                 ('off', False, ['train.teachers=[]'], False),
+    'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]'], False),
+    'res_force_coupling':  ('on', True, [*FORCE, 'forces.groups=[coupling]'], False),
+    'res_force_chi':       ('on', True, [*FORCE, 'forces.groups=[chi]'], False),
 }
 
-ARMS = ['seq', 'res_struct', 'res_force', 'res_struct_force']          # the four arms of the comparison; the channel-group variants are optional
+MAIN = 'cr_struct_force'
+ARMS = ['cr_struct_force', 'res_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq']    # compared by compare_arms.py, main test first
 DEFAULT_VARIANTS = ','.join(ARMS)
+
+
+def check_contrastive_on(names, overrides):
+    """The contrastive variants rely on the config defaults; stop if config.yaml (or --set) turned the term or phase J off, or they would silently
+    be residual-only copies."""
+    if not any(VARIANTS[n][3] for n in names):
+        return
+    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+    for kv in overrides:
+        key, _, val = kv.partition('=')
+        if key in ('loss.lambda_align', 'train.joint_epochs'):
+            sec, name = key.split('.')
+            cfg[sec][name] = float(val)
+    assert cfg['loss']['lambda_align'] > 0 and cfg['train']['joint_epochs'] > 0, \
+        'contrastive variants need loss.lambda_align > 0 and train.joint_epochs > 0 (config.yaml defaults); drop them from --variants or turn them on'
 
 
 def run(cmd, dry):
@@ -82,7 +113,7 @@ def main():
     ap.add_argument('--out', default='runs/study')
     ap.add_argument('--cache-dir', default='cache', help='embeddings, structures and force arrays; shared between studies so nothing is downloaded twice')
     ap.add_argument('--min-count', type=int, default=10)
-    ap.add_argument('--variants', default=DEFAULT_VARIANTS, help=f'comma-separated, from {list(VARIANTS)}')
+    ap.add_argument('--variants', default=DEFAULT_VARIANTS, help=f'comma-separated, from {list(VARIANTS)}; default: the main test and its ablations')
     ap.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2], help='training seeds; the split is fixed (data.split_seed) so every seed has the same test proteins')
     ap.add_argument('--set', nargs='*', default=[])
     ap.add_argument('--skip-train', action='store_true', help='reuse trained variants that already exist')
@@ -94,6 +125,7 @@ def main():
     assert not unknown, f'unknown variants {unknown}; choose from {list(VARIANTS)}'
     os.makedirs(out, exist_ok=True)
     sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={a.cache_dir}', *COMMON, *a.set]
+    check_contrastive_on(names, a.set)
     table_in = os.path.join(out, 'table_input.csv')
     if not dry:
         pd.read_csv(a.table, dtype=str).fillna('').drop(columns='split', errors='ignore').to_csv(table_in, index=False)
@@ -104,9 +136,9 @@ def main():
         for name in names:
             d = os.path.join(out, f'seed{seed}', name)
             if not (a.skip_train and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
-                structure, uses_force, extra = VARIANTS[name]
+                structure, uses_force, extra, contrastive = VARIANTS[name]
                 run([py, 'mp.py', 'train', *common, '--structure', structure, *(['--force-tsv', tsv] if uses_force else []), '--out', d,
-                     '--set', *sets, f'train.seed={seed}', *extra], dry)
+                     '--set', *sets, f'train.seed={seed}', *extra, *([] if contrastive else NO_CONTRASTIVE)], dry)
 
     # 2. one protein set and split for everything that follows: identical across variants and seeds
     table_used, test_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'test_proteins.csv')
@@ -125,7 +157,7 @@ def main():
     for seed in a.seeds:
         sd = os.path.join(out, f'seed{seed}')
         run([py, 'force_modality/export_gains.py', '--runs', sd, '--out', os.path.join(sd, 'gains'), '--variants', a.variants], dry)
-    if set(ARMS) <= set(names):
+    if {MAIN, 'seq'} <= set(names):
         run([py, 'force_modality/compare_arms.py', '--runs', out, '--seeds', *map(str, a.seeds), '--out', os.path.join(out, 'comparison'),
              '--min-count', str(a.min_count)], dry)
     if dry:
