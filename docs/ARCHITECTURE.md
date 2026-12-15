@@ -55,7 +55,9 @@ The study turns phase J and the contrastive term off in every variant (`joint_ep
 
 ## 5. Models
 
-One protein set, one split, one scorer. Every variant trains, validates and tests on all proteins of the table, with the same split. Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two variants differ, then writes the scoring table and the test proteins from that shared split.
+One protein set, one split, one scorer. Every variant and every seed trains, validates and tests on all proteins of the table, with the same split: the split depends only on `data.split_seed`, never on the training seed, so repeated seeds share their test proteins. Each run writes `proteins.csv` (id, split, group); `run_study.py` stops if two runs differ, lists any protein that was dropped, then writes the scoring table and the test proteins from that shared split. Models are picked by validation score only (the sequence-only validation path); test proteins are used for scoring and nothing else.
+
+Force rows are aligned to the structure by sequence, because the simulated systems and the structures often differ in length (the simulation can be truncated or carry extra residues). Structure residues with no force row are masked. `cache/forces/alignment_*.csv` records, for every protein, its force rows, structure residues, matched residues and status, and the training log names every protein that ends up without force input.
 
 | Variant | Trained on | What it gives |
 |---|---|---|
@@ -63,7 +65,7 @@ One protein set, one split, one scorer. Every variant trains, validates and test
 | `res_struct` | sequence + structure | sequence + structure; its frozen structure teacher is the structure-only model |
 | `res_force` | sequence + force | sequence + force; its frozen force teacher is the force-only model |
 | `res_struct_force` | sequence + structure + force | the full model, and again both teachers alone |
-| `res_force_stiffness`, `res_force_coupling`, `res_force_chi` | sequence + one force channel group | which force channels carry signal |
+| `res_force_stiffness`, `res_force_coupling`, `res_force_chi` | sequence + one force channel group | which force channels carry signal (optional: `--variants`) |
 
 There is no separate structure-only or force-only training run. A teacher is trained alone on the targets (phase A), early-stopped on its own validation score and then frozen; scored alone it is exactly that model, and phase B cannot change it.
 
@@ -79,6 +81,8 @@ Every variant is scored on every subset of the modalities it was trained with, o
 | `res_struct_force` | sequence, structure, force, sequence+structure, sequence+force, structure+force, sequence+structure+force |
 
 Row names read `res_force  [infer: sequence+force]`. This separates three questions: how good each modality is on its own (structure, force), whether training with a teacher improved the deployed sequence-only model (the `sequence` row of a `res_*` variant against `seq`), and whether a modality helps when it is available at inference (`sequence+force` against `sequence`).
+The four arms (each given all its modalities) are compared in pairs on the same test proteins by a paired bootstrap: test-protein groups are resampled with replacement, both arms are scored on every resample, and the difference of Fmax (and micro AUPR) is recorded. The key comparison is structure+force against structure alone. Each seed gets its own interval; the seed average uses the same resamples for all seeds. A gain is claimed only when the 95% interval excludes zero, and every arm and every comparison is reported, including those where force lowers the score. The difference between the two arms also includes the extra force teacher's capacity; `res_struct_force` scored on sequence+structure alone (force withheld) is in the per-seed score tables as the within-model reference.
+
 The sequence-only row is the deployed path (`mp.py predict` without `--structure on` computes the same thing without reading structures or the force table). `force_modality/export_gains.py` writes the learned gain of every GO term.
 Metrics: Fmax, micro/macro AUPR and bootstrap intervals (`benchmark/score.py`).
 
@@ -92,16 +96,17 @@ python force_modality/make_force_benchmark.py \
   --structure-dir data_branch/filtered_mf_reshuffled/structures \
   --out force_modality/out/force_all.csv
 
-bash force_modality/run_study.sh          # PY=..., CSV=..., TSV=..., OUT=... override the defaults; choose a GPU with CUDA_VISIBLE_DEVICES
+bash force_modality/run_study.sh          # SEEDS="0 1 2" (3-5 recommended), PY=..., CSV=..., TSV=..., OUT=... override the defaults; choose a GPU with CUDA_VISIBLE_DEVICES
 ```
 
 | Output | Content |
 |---|---|
-| `runs/study/inference/scores.md`, `scores.csv` | Fmax / AUPR of every row above |
-| `runs/study/gains/` | residual gains per GO term |
+| `runs/study/seed<N>/inference/scores.md`, `scores.csv` | Fmax / AUPR of every row above, per seed |
+| `runs/study/comparison/comparison.md`, `comparison.csv`, `arms_by_seed.csv` | every arm, and the paired differences with intervals |
+| `runs/study/seed<N>/gains/` | residual gains per GO term |
 | `force_modality/out/` | copies of the main tables |
 
-Training is heavy (256-wide, 8-layer graph networks, seven variants); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
+Training is heavy (256-wide, 8-layer graph networks, four arms times several seeds); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
 
 ## 8. Known limits
 

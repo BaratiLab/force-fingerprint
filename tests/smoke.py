@@ -263,6 +263,22 @@ def joint_align_all_pairs():
     print('  ok  joint align: every pair contributes; teachers picked by name; seq stays trainable', flush=True)
 
 
+def split_independent_of_seed():
+    """The train/valid/test proteins depend on data.split_seed only, so repeated training seeds compare on the same test proteins."""
+    from multipeptide.data import build_records
+    got = {}
+    nosplit = os.path.join(OUT, 'demo_nosplit.csv')                  # the demo table with its own split column removed, so the code splits
+    pd.read_csv(os.path.join(ROOT, CSV), dtype=str).drop(columns='split', errors='ignore').to_csv(nosplit, index=False)
+    for tag, seed, split_seed in (('a', 0, 0), ('b', 7, 0), *[(f'c{k}', 0, k) for k in range(1, 6)]):
+        cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))
+        cfg['data'].update(csv=nosplit, root=os.path.join(ROOT, DEMO), cache_dir=os.path.join(ROOT, 'cache'), targets=['go_terms'], split_seed=split_seed)
+        cfg['train']['seed'] = seed
+        got[tag] = {r['id']: r['split'] for r in build_records(cfg, log=lambda *_: None)[0]}
+    assert got['a'] == got['b'], 'the training seed must not change the split'
+    assert any(got['a'] != v for k, v in got.items() if k.startswith('c')), 'data.split_seed must change the split'
+    print('  ok  split depends on data.split_seed only (training seeds share their test proteins)', flush=True)
+
+
 def force_table_rows():
     """Every protein of force_all.csv is a system of the real force table, and nothing else was added."""
     if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
@@ -279,6 +295,7 @@ if __name__ == '__main__':
     print('offline checks')
     checkpoint_equivalence()
     force_alignment()
+    split_independent_of_seed()
     residual_head_init()
     joint_align_all_pairs()
     force_table_rows()

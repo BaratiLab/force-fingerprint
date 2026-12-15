@@ -99,21 +99,32 @@ def prepare(df, cols, structs, cfg, log=print):
     outdir = os.path.join(cfg['data']['cache_dir'], 'forces')
     os.makedirs(outdir, exist_ok=True)
     tag = hashlib.md5(('|'.join(names) + str(fc.get('suffix')) + str(fc.get('groups')) + os.path.abspath(fc['tsv'])).encode()).hexdigest()[:8]
-    files, why = [], {}
+    files, why, rows = [], {}, []
     for i, r in df.iterrows():
         pid, h, path = r[cols['id']], structs[i], ''
+        n_md, n_st, n_ok, status = 0, 0, 0, ''
         if pid not in data:
-            why['no force data'] = why.get('no force data', 0) + 1
+            status = 'no force data'
         elif h is None or 'seq' not in h:
-            why['no structure'] = why.get('no structure', 0) + 1
+            n_md, status = len(data[pid][0]), 'no structure'
         else:
             X, cov = build_array(data[pid], h['seq'])
+            n_md, n_st, n_ok = len(data[pid][0]), len(h['seq']), int(round(cov * len(h['seq'])))
             if cov <= 0 or cov < fc.get('min_coverage', 0.6):         # never an array without a single matched residue
-                why['low coverage'] = why.get('low coverage', 0) + 1
+                status = 'low coverage'
             else:
                 path = os.path.join(outdir, f'{pid}_{tag}.npz')
                 np.savez_compressed(path, X=X)
+                status = 'aligned' if n_ok == n_st == n_md else 'aligned, partly masked'
+        why[status] = why.get(status, 0) + 1
+        rows.append(dict(protein_id=pid, force_residues=n_md, structure_residues=n_st, matched=n_ok, status=status))
         files.append(path)
     have = sum(bool(p) for p in files)
-    log(f'[forces] {have}/{len(files)} proteins have force arrays ({len(names)} channels)' + (f'; without: {why}' if why else ''))
+    log(f'[forces] {have}/{len(files)} proteins have force arrays ({len(names)} channels): {why}')
+    for r in rows:
+        if not r['status'].startswith('aligned'):
+            log(f'[forces] no force input for {r["protein_id"]}: {r["status"]}')
+    log_path = os.path.join(outdir, f'alignment_{tag}.csv')           # one line per protein: how its force rows met its structure
+    pd.DataFrame(rows).to_csv(log_path, index=False)
+    log(f'[forces] per-protein alignment log: {log_path}')
     return files, names

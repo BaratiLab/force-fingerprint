@@ -1,0 +1,125 @@
+"""Does force add anything beyond sequence and structure? Paired comparison of the four arms on the same test proteins.
+
+Arms, each given every modality it was trained with at inference (the inputs come from analyze_modalities.py):
+  sequence                 seq              [infer: sequence]
+  sequence+structure       res_struct       [infer: sequence+structure]
+  sequence+force           res_force        [infer: sequence+force]
+  sequence+structure+force res_struct_force [infer: sequence+structure+force]
+
+For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the
+split was made), both arms are scored on the same resample, and the difference of the metric is recorded: a paired bootstrap. The
+interval of a seed is the 2.5-97.5 percentile of its differences. The seed average uses the same resamples for every seed, so its interval
+is the percentile interval of the seed-averaged difference. A gain (or a loss) is stated only when that interval excludes zero.
+The key comparison is structure+force against structure alone.
+
+  python force_modality/compare_arms.py --runs runs/study --seeds 0 1 2 --out runs/study/comparison
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, ROOT)
+from benchmark.score import read_predictions, split_terms, vocabulary  # noqa: E402
+from multipeptide.targets import metrics  # noqa: E402
+
+ARMS = {'sequence': ('seq', 'sequence'),
+        'sequence+structure': ('res_struct', 'sequence+structure'),
+        'sequence+force': ('res_force', 'sequence+force'),
+        'sequence+structure+force': ('res_struct_force', 'sequence+structure+force')}
+# (arm, reference); the first is the key comparison
+PAIRS = [('sequence+structure+force', 'sequence+structure'), ('sequence+force', 'sequence'), ('sequence+structure', 'sequence'),
+         ('sequence+structure+force', 'sequence'), ('sequence+structure+force', 'sequence+force')]
+METRICS = ('fmax', 'aupr_micro')
+
+
+def npz(seed_dir, variant, infer):
+    return os.path.join(seed_dir, 'inference', f'{variant}__infer_{infer}_go_terms_probs.npz')
+
+
+def verdict(lo, hi):
+    return 'gain' if lo > 0 else 'loss' if hi < 0 else 'no clear difference'
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--runs', required=True, help='study folder with seed<N>/ subfolders (run_study.py --seeds)')
+    ap.add_argument('--seeds', type=int, nargs='+', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--min-count', type=int, default=10)
+    ap.add_argument('--n-boot', type=int, default=1000)
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    table = pd.read_csv(os.path.join(a.runs, 'table_used.csv'), dtype=str).fillna('')
+    group = pd.read_csv(os.path.join(a.runs, f'seed{a.seeds[0]}', ARMS['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict()
+    terms = vocabulary(table, a.min_count)
+    index = {t: i for i, t in enumerate(terms)}
+    test = table[table.split == 'test'].set_index('protein_id')
+    y = np.zeros((len(test), len(terms)), np.float32)
+    for r, cell in enumerate(test.go_terms):
+        for t in split_terms(cell):
+            if t in index:
+                y[r, index[t]] = 1
+    keep = y.sum(1) > 0
+    ids, y = np.array(test.index)[keep], y[keep]
+    print(f'{len(terms)} terms; {len(test)} test proteins, {len(ids)} with a label in the vocabulary (the same for every arm and seed)')
+
+    probs = {}                                                       # (seed, arm) -> [n, terms]
+    for s in a.seeds:
+        for arm, (variant, infer) in ARMS.items():
+            pred = read_predictions(npz(os.path.join(a.runs, f'seed{s}'), variant, infer), terms)
+            assert all(i in pred for i in ids), f'seed {s} {arm}: missing test proteins'
+            probs[s, arm] = np.stack([pred[i] for i in ids])
+
+    # resamples: groups drawn with replacement, shared by every arm and seed
+    rng = np.random.default_rng(0)
+    g = np.array([group.get(i, i) for i in ids])
+    members = {u: np.where(g == u)[0] for u in np.unique(g)}
+    ug = list(members)
+    draws = [np.concatenate([members[ug[k]] for k in rng.integers(0, len(ug), len(ug))]) for _ in range(a.n_boot)]
+
+    def stat(arm, s, ix, m):
+        return metrics('multilabel', y[ix], probs[s, arm][ix])[m]
+
+    arm_rows = []
+    for s in a.seeds:
+        for arm in ARMS:
+            full = metrics('multilabel', y, probs[s, arm])
+            arm_rows.append(dict(seed=s, arm=arm, n_proteins=len(ids), **{m: full[m] for m in METRICS}))
+    arms = pd.DataFrame(arm_rows)
+    arms.to_csv(os.path.join(a.out, 'arms_by_seed.csv'), index=False)
+
+    rows = []
+    for m in METRICS:
+        boot = {(s, arm): np.array([stat(arm, s, ix, m) for ix in draws]) for s in a.seeds for arm in ARMS}
+        for arm, ref in PAIRS:
+            per = np.stack([boot[s, arm] - boot[s, ref] for s in a.seeds])          # [seed, boot]
+            point = [arms[(arms.seed == s) & (arms.arm == arm)][m].item() - arms[(arms.seed == s) & (arms.arm == ref)][m].item() for s in a.seeds]
+            for s, d, b in zip(a.seeds, point, per):
+                lo, hi = np.quantile(b, [.025, .975])
+                rows.append(dict(metric=m, arm=arm, reference=ref, seed=str(s), diff=d, ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
+            avg = per.mean(0)
+            lo, hi = np.quantile(avg, [.025, .975])
+            rows.append(dict(metric=m, arm=arm, reference=ref, seed=f'mean of {len(a.seeds)}', diff=float(np.mean(point)), ci_low=lo, ci_high=hi,
+                             verdict=verdict(lo, hi)))
+    res = pd.DataFrame(rows)
+    res.to_csv(os.path.join(a.out, 'comparison.csv'), index=False)
+
+    mean = arms.groupby('arm')[list(METRICS)].agg(['mean', 'std']).round(3)
+    summ = res[res.seed.str.startswith('mean')].drop(columns='seed').round(3)
+    with open(os.path.join(a.out, 'comparison.md'), 'w') as f:
+        f.write(f'{len(ids)} test proteins, {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')
+        f.write('Every arm (mean and standard deviation over seeds):\n\n' + mean.to_string() + '\n\n')
+        f.write('Differences, arm minus reference, seed average with 95% paired-bootstrap interval:\n\n' + summ.to_string(index=False) + '\n\n')
+        f.write('Per seed:\n\n' + res[~res.seed.str.startswith('mean')].round(3).to_string(index=False) + '\n')
+    print(open(os.path.join(a.out, 'comparison.md')).read())
+
+
+if __name__ == '__main__':
+    main()

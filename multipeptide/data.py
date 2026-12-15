@@ -272,7 +272,7 @@ def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_
         attach_features(recs, df, feature_state or [], base_dirs)
         return recs, [], feature_state or []
 
-    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], cfg['train']['seed'])
+    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], d.get('split_seed', 0))
     train_mask = np.array([r['split'] == 'train' for r in recs])
     assert train_mask.sum() > 0, 'no training rows'
     targets = fit_targets(df, cols, cfg, train_mask, log)

@@ -5,10 +5,11 @@ Design, variants, phases and how to read the score table: [`docs/ARCHITECTURE.md
 | File | Role |
 |---|---|
 | `make_force_benchmark.py` | force TSV + DPFunc manifest + sequences -> `out/force_all.csv`: exactly the force table's proteins, DPFunc labels, no split |
-| `run_study.py` / `run_study.sh` | train every variant on all proteins (one shared split) -> shared scoring table -> score every variant on every subset of its modalities -> gains |
+| `run_study.py` / `run_study.sh` | train the four arms for several seeds on one shared split -> shared scoring table -> score every variant on every subset of its modalities -> gains -> paired comparison |
 | `analyze_modalities.py` | score a trained variant on every subset of its modalities (sequence, structure, force, sequence+structure, ...) |
+| `compare_arms.py` | paired bootstrap of the difference between arms on the same test proteins, per seed and averaged over seeds |
 | `export_gains.py` | residual gain of every GO term |
 
 ```bash
-bash force_modality/run_study.sh        # results: runs/study/inference/scores.md (copied to force_modality/out/)
+bash force_modality/run_study.sh        # SEEDS="0 1 2 3 4" for five seeds; results: runs/study/comparison/comparison.md (copied to force_modality/out/)
 ```

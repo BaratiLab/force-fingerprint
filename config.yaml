@@ -14,6 +14,7 @@ data:
   domain_min_count: 2      # InterPro column: keep domain ids seen >= this often in train
   max_len: 1000            # residues (ESM-2 limit 1022)
   fractions: [0.8, 0.1, 0.1]   # used when the CSV has no `split` column
+  split_seed: 0                # seed of that split; independent of train.seed, so repeated training seeds all see the same train/valid/test proteins
 
 structure:
   use: true                      # false = pure sequence model: no structure is looked up or used (--structure off)
