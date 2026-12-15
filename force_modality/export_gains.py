@@ -36,8 +36,8 @@ def main():
             print(f'[gains] skip {name}: no checkpoint')
             continue
         model, targets, ck = load_run(run_dir, torch.device('cpu'))[0]
-        if not model.residual:
-            print(f'[gains] skip {name}: not residual head')
+        if not model.residual or ck['cfg']['train'].get('solo'):
+            print(f'[gains] skip {name}: no residual gains (not a residual head, or a single-input run)')
             continue
         t = next(x for x in targets if x.name == 'go_terms')
         gains = model.residual_gains()['go_terms']

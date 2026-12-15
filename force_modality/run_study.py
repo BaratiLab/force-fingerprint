@@ -14,14 +14,15 @@ Models (every one trained with the sizes of config.yaml; the graph networks of s
               cr_force          sequence + force               contrastive + residual         (removes structure)
               res_struct        sequence + structure           residual head only
               res_force         sequence + force               residual head only
-              seq               sequence only                  (removes structure and force)
-  baselines   structure only, force only   single-input models next to `seq`: the structure / force teacher of res_struct / res_force, trained alone on
-                                            the labels and frozen, scored without the sequence (an inference subset, so nothing extra is trained)
+              seq_only          sequence only                  (removes structure and force)
+              struct_only       structure only                 trained alone on the labels, scored without the sequence (single-input baseline)
+              force_only        force only                     the same for the force network
   optional    res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only (--variants)
 "Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
 embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
-A teacher is first trained alone on the targets and then frozen (residual-only variants), or trained alone and then co-adapted in phase J
-before it is frozen (contrastive variants). The structure-only / force-only baselines are the residual-only teachers, which no later phase changes.
+In the other variants a teacher is first trained alone on the targets and then frozen (residual-only), or trained alone and then co-adapted in
+phase J before it is frozen (contrastive). struct_only and force_only are runs of their own (train.solo): that first phase alone, with no
+sequence training, no other input and no contrastive term, each trained and early-stopped like `seq_only` is.
 
 Flow
   1. Train every variant for every seed (--seeds, default 0 1 2) on the same proteins and the same split (data.split_seed, independent
@@ -75,14 +76,16 @@ VARIANTS = {
     'cr_force':            ('on', True, FORCE, True),
     'res_struct':          ('on', False, STRUCT, False),
     'res_force':           ('on', True, FORCE, False),
-    'seq':                 ('off', False, ['train.teachers=[]'], False),
+    'seq_only':            ('off', False, ['train.teachers=[]'], False),
+    'struct_only':         ('on', False, [*STRUCT, 'train.solo=struct'], False),                # single-input baselines: the network trained alone, no sequence
+    'force_only':          ('on', True, [*FORCE, 'train.solo=force'], False),
     'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]'], False),
     'res_force_coupling':  ('on', True, [*FORCE, 'forces.groups=[coupling]'], False),
     'res_force_chi':       ('on', True, [*FORCE, 'forces.groups=[chi]'], False),
 }
 
 MAIN = 'cr_struct_force'
-ARMS = ['cr_struct_force', 'res_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq']    # compared by compare_arms.py, main test first
+ARMS = ['cr_struct_force', 'res_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 
@@ -158,7 +161,7 @@ def main():
     for seed in a.seeds:
         sd = os.path.join(out, f'seed{seed}')
         run([py, 'force_modality/export_gains.py', '--runs', sd, '--out', os.path.join(sd, 'gains'), '--variants', a.variants], dry)
-    if {MAIN, 'seq'} <= set(names):
+    if {MAIN, 'seq_only'} <= set(names):
         run([py, 'force_modality/compare_arms.py', '--runs', out, '--seeds', *map(str, a.seeds), '--out', os.path.join(out, 'comparison'),
              '--min-count', str(a.min_count)], dry)
     if dry:

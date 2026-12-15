@@ -298,6 +298,24 @@ def write_predictions(head, targets, path):
     pd.DataFrame(cols).to_csv(path, index=False)
 
 
+def save_and_evaluate(model, cfg, targets, fstates, dv, loaders, student, hist, dev, out_dir):
+    """Write the checkpoint and the validation / test scores of the deployed path `student` (plus every context path)."""
+    torch.save(dict(model=model.state_dict(), cfg=cfg, targets=[t.state() for t in targets], features=fstates, domains=dv), os.path.join(out_dir, 'best.pt'))
+    res = evaluate_run(model, targets, loaders, student, dev, cfg['train'], out_dir)
+    json.dump(dict(results=res, history=hist), open(os.path.join(out_dir, 'results.json'), 'w'), indent=1, default=float)
+    return res
+
+
+def train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log):
+    """A single-input baseline (train.solo = struct | force): the modality's network is trained alone on the targets, early-stopped on its own
+    validation score, and scored without the sequence. No sequence training, no other modality, no contrastive term, no residual gains. This is
+    the same phase A the teachers go through, as a run of its own."""
+    assert solo != 'seq' and solo in model.mods, f"train.solo must name a non-sequence modality of this run ({list(model.mods)}), got {solo!r}"
+    log(f'[train] {out_dir}: solo {solo}: trained alone on the targets, scored without the sequence')
+    hist = fit_teacher(model, solo, loaders[:2], targets, cfg, dev, log, freeze=False)
+    return save_and_evaluate(model, cfg, targets, fstates, dv, loaders, (solo,), hist, dev, out_dir)
+
+
 def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     """Three-phase multi-teacher training when train.teachers is set:
 
@@ -321,6 +339,9 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         log('[structure] as_modality=false: coords loaded for force/geometry only; no structure encoder')
     loaders = make_loaders(recs, plm, dv, fstates, targets, t_)
     model = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
+    solo = t_.get('solo')
+    if solo:
+        return train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log)
     teacher = pick_teachers(cfg, model)
     # Seq is never frozen: even if listed as a teacher it remains the deploy / student path.
     freeze_teachers = [k for k in teacher if k != 'seq']
@@ -375,10 +396,7 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         assert all(torch.equal(a.cpu(), p.detach().cpu()) for a, p in zip(snapshot, frozen_params)), 'BUG: the frozen teacher changed during phase B'
         log('[teacher] verified: teacher weights identical after phase B (frozen)')
 
-    torch.save(dict(model=model.state_dict(), cfg=cfg, targets=[t.state() for t in targets], features=fstates, domains=dv), os.path.join(out_dir, 'best.pt'))
-    res = evaluate_run(model, targets, loaders, ('seq',), dev, t_, out_dir)
-    json.dump(dict(results=res, history=hist), open(os.path.join(out_dir, 'results.json'), 'w'), indent=1, default=float)
-    return res
+    return save_and_evaluate(model, cfg, targets, fstates, dv, loaders, ('seq',), hist, dev, out_dir)
 
 
 def run_training(cfg, log=print):

@@ -69,11 +69,11 @@ The main test is sequence + structure + force with the contrastive term and the 
 | `cr_force` | sequence + force | contrastive (1 pair) + residual | removes structure |
 | `res_struct` | sequence + structure | residual only | removes force and contrastive |
 | `res_force` | sequence + force | residual only | removes structure and contrastive |
-| `seq` | sequence only | none | removes structure and force: the baseline |
-| structure only, force only | the teachers of `res_struct` / `res_force`, trained alone | none | single-input baselines next to `seq` (no sequence): scored as `res_struct  [infer: structure]` and `res_force  [infer: force]` |
+| `seq_only` | sequence only | none | removes structure and force: the baseline |
+| `struct_only`, `force_only` | structure only / force only (`train.solo`) | none | single-input baselines next to `seq_only`: the network trained alone on the labels, scored without the sequence |
 | `res_force_stiffness`, `res_force_coupling`, `res_force_chi` | sequence + one force channel group | residual only | which force channels carry signal (optional: `--variants`) |
 
-There is no separate structure-only or force-only training run. A teacher is trained alone on the targets (phase A) and early-stopped on its own validation score; in the contrastive variants it is then co-adapted in phase J. It is frozen afterwards and phase B cannot change it. The structure-only and force-only baselines are the teachers of the residual-only variants (`res_struct`, `res_force`) scored alone, so no sequence and no contrastive term ever touched them.
+There is no separate structure-only or force-only training run. A teacher is trained alone on the targets (phase A) and early-stopped on its own validation score; in the contrastive variants it is then co-adapted in phase J. It is frozen afterwards and phase B cannot change it. The structure-only and force-only baselines are runs of their own (`train.solo=struct|force`): only that first phase, with no sequence training, no other input and no contrastive term, scored without the sequence.
 
 ## 6. Evaluation: what is given at inference
 
@@ -81,12 +81,14 @@ Every variant is scored on every subset of the modalities it was trained with, o
 
 | Model | Inputs scored |
 |---|---|
-| `seq` | sequence |
+| `seq_only` | sequence |
+| `struct_only` | structure |
+| `force_only` | force |
 | `cr_struct`, `res_struct` | sequence, structure, sequence+structure |
 | `cr_force`, `res_force` | sequence, force, sequence+force |
 | `cr_struct_force`, `res_struct_force` | sequence, structure, force, sequence+structure, sequence+force, structure+force, sequence+structure+force |
 
-Row names read `cr_force  [infer: sequence+force]`. This separates three questions: how good each modality is on its own (structure, force), whether training with a teacher improved the deployed sequence-only model (the `sequence` row of a `res_*` variant against `seq`), and whether a modality helps when it is available at inference (`sequence+force` against `sequence`).
+Row names read `cr_force  [infer: sequence+force]`. This separates three questions: how good each modality is on its own (structure, force), whether training with a teacher improved the deployed sequence-only model (the `sequence` row of a `res_*` variant against `seq_only`), and whether a modality helps when it is available at inference (`sequence+force` against `sequence`).
 The arms (each given all its modalities) are compared in pairs on the same test proteins by a paired bootstrap: test-protein groups are resampled with replacement, both arms are scored on every resample, and the difference of Fmax (and micro AUPR) is recorded. The main test is the full model against sequence alone and against the same model without force (`cr_struct_force` against `cr_struct`); the other pairs are its ablations: without the contrastive term, without structure, against the single-input baselines (structure only, force only), and the residual-only twins. Each seed gets its own interval; the seed average uses the same resamples for all seeds. A gain is claimed only when the 95% interval excludes zero, and every arm and every comparison is reported, including those where force lowers the score. The difference between the two arms also includes the extra force teacher's capacity; `cr_struct_force` scored on sequence+structure alone (force withheld) is in the per-seed score tables as the within-model reference.
 
 The sequence-only row is the deployed path (`mp.py predict` without `--structure on` computes the same thing without reading structures or the force table). `force_modality/export_gains.py` writes the learned gain of every GO term.
@@ -112,7 +114,7 @@ bash force_modality/run_study.sh          # SEEDS="0 1 2" (3-5 recommended), PY=
 | `runs/study/seed<N>/gains/` | residual gains per GO term |
 | `force_modality/out/` | copies of the main tables |
 
-Training is heavy (256-wide, 8-layer graph networks, seven arms times several seeds, the contrastive arms with an extra joint phase); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
+Training is heavy (256-wide, 8-layer graph networks, nine runs times several seeds, the contrastive arms with an extra joint phase); run it on the GPU machine. The deployed sequence-only path reads neither structures nor the force table, so a trained checkpoint predicts without them. Checks that run on a laptop: `python tests/smoke.py`.
 
 ## 8. Known limits
 

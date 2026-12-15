@@ -70,8 +70,10 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
                     collate_fn=functools.partial(collate, targets=targets, fstates=ck['features']))
 
     outs = {}
-    for k in range(1, len(model.mods) + 1):
-        for use in itertools.combinations(model.mods, k):
+    solo = cfg['train'].get('solo')                                  # a single-input baseline has only its own modality trained
+    mods = (solo,) if solo else model.mods
+    for k in range(1, len(mods) + 1):
+        for use in itertools.combinations(mods, k):
             infer = '+'.join(NAMES.get(m, m) for m in use)
             npz = os.path.join(out_dir, f'{name}__infer_{infer}_{TARGET}_probs.npz')
             if not os.path.exists(npz):

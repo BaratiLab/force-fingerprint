@@ -1,8 +1,8 @@
 """Does force add anything beyond sequence and structure? Paired comparison of the arms on the same test proteins.
 
 Main test: sequence+structure+force with contrastive alignment and the residual head together (`cr_struct_force`). The other arms are its ablations:
-remove the contrastive term (`res_struct_force`), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq`), plus the
-residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models, the single-input baselines next to `seq` (the teachers of `res_struct` and `res_force`, trained alone on the labels, scored without the sequence). Each arm is given every modality it was trained with at inference (the inputs come from
+remove the contrastive term (`res_struct_force`), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the
+residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models (`struct_only`, `force_only`): single-input baselines next to `seq_only`, each trained alone on the labels and scored without the sequence. Each arm is given every modality it was trained with at inference (the inputs come from
 analyze_modalities.py). Arms whose runs are missing are left out.
 
 For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the
@@ -33,11 +33,11 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         'seq+force, contrastive+residual': ('cr_force', 'sequence+force'),
         'seq+struct, residual': ('res_struct', 'sequence+structure'),
         'seq+force, residual': ('res_force', 'sequence+force'),
-        'sequence': ('seq', 'sequence'),
-        # the single-input baselines next to the sequence model: the teachers of the residual-only models, trained alone on the labels (phase A) and
-        # frozen, scored without the sequence (an inference subset; no sequence, no contrastive term ever touches them)
-        'structure only': ('res_struct', 'structure'),
-        'force only': ('res_force', 'force')}
+        'sequence': ('seq_only', 'sequence'),
+        # the single-input baselines next to the sequence model: runs of their own (train.solo), trained alone on the labels and scored without
+        # the sequence
+        'structure only': ('struct_only', 'structure'),
+        'force only': ('force_only', 'force')}
 MAIN = 'seq+struct+force, contrastive+residual'
 # (arm, reference); the first two are the main test (the full model against force removed, and against sequence only), then the ablations
 PAIRS = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),

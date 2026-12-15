@@ -352,6 +352,14 @@ if __name__ == '__main__':
     assert "freeze=['struct']" in out and 'kept trainable (deploy path)' in out, out[-1200:]
     show('A  teachers=[seq,struct] (seq stays trainable, struct frozen)', tj)
 
+    print('single-input baseline (train.solo)')
+    so, out = train('A_struct_solo', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.solo=struct'], stdin=subprocess.DEVNULL)
+    assert '[teacher:struct]' in out and '[student]' not in out and '[joint]' not in out, 'solo = the modality\'s own phase only\n' + out[-1200:]
+    for f in glob.glob(os.path.join(so, 'per_target', '*', 'results.json')):
+        ps = json.load(open(f))['results']['test']
+        assert all(np.isfinite(v['score']) for k, v in ps.items() if not k.startswith('_')), ps
+    show('A  train.solo=struct: structure network alone, scored without the sequence', so)
+
     print('residual head')
     rr, out = train('A_residual', T2, sets=['model.head=residual', 'loss.gain_l1=0.001'], stdin=subprocess.DEVNULL)
     show('A  default + model.head=residual (+ L1 on the gains)', rr)
@@ -373,6 +381,9 @@ if __name__ == '__main__':
         assert pa.equals(pb) and len(pa) >= 30, 'force and sequence arms must train on the same proteins'
         assert set(pa.id) <= set(pd.read_csv(sub).protein_id), 'only proteins of the force table are used'
         show('F  sequence + force teacher (residual head)', fo)
+        f1, out = train('F_force_solo', fargs, sets=[*fsets, 'train.teachers=[force]', 'train.solo=force'], csv=sub, stdin=subprocess.DEVNULL)
+        assert '[teacher:force]' in out and '[student]' not in out, out[-1200:]
+        show('F  train.solo=force: force network alone, scored without the sequence', f1)
         f3, out = train('F_three', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]',
                                                 'structure.as_modality=true', 'loss.lambda_align=1.0', 'train.joint_epochs=1'], csv=sub, stdin=subprocess.DEVNULL)
         joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
