@@ -15,12 +15,13 @@ Models (every one trained with the sizes of config.yaml; the graph networks of s
               res_struct        sequence + structure           residual head only
               res_force         sequence + force               residual head only
               seq               sequence only                  (removes structure and force)
+  baselines   structure only, force only   single-input models next to `seq`: the structure / force teacher of res_struct / res_force, trained alone on
+                                            the labels and frozen, scored without the sequence (an inference subset, so nothing extra is trained)
   optional    res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only (--variants)
 "Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
 embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
-There is no separate structure-only or force-only training: a teacher is first trained alone on the targets and then frozen (residual-only
-variants), or trained alone and then co-adapted in phase J before it is frozen (contrastive variants); that frozen teacher scored alone is the
-structure-only / force-only model.
+A teacher is first trained alone on the targets and then frozen (residual-only variants), or trained alone and then co-adapted in phase J
+before it is frozen (contrastive variants). The structure-only / force-only baselines are the residual-only teachers, which no later phase changes.
 
 Flow
   1. Train every variant for every seed (--seeds, default 0 1 2) on the same proteins and the same split (data.split_seed, independent
