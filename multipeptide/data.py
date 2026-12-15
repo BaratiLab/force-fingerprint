@@ -7,6 +7,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset, Sampler
 
+from . import atomic
 from .columns import clean_seq, detect
 from .features import encode_tabular, fit_array, fit_tabular, load_array, resolve_path
 from .fetch import Resolver
@@ -92,7 +93,7 @@ def resolve_structures(df, cols, cfg, log=print):
         report.append(dict(id=r[cols['id']], status='ok' if h else 'missing', source=h and h['source'],
                            accession=h and h['accession'], chain=h and h['chain'], coverage=h and round(h['coverage'], 3), plddt=h and (None if h.get('plddt') is None else round(h['plddt'], 1)),
                            struct_len=h and h['struct_len'], seq_len=len(seq), notes=' | '.join(c['notes'])))
-    torch.save(cache, path)
+    atomic.write(path, lambda f: torch.save(cache, f))
     rep = pd.DataFrame(report)
     rep.to_csv(os.path.join(d['cache_dir'], 'structure_report.tsv'), sep='\t', index=False)
     log('[structures] ' + ', '.join(f'{k}={v}' for k, v in rep.source.fillna('MISSING').value_counts().items()))

@@ -300,6 +300,38 @@ def study_variants():
     print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, one-input or sequence-only', flush=True)
 
 
+def cache_writes_are_atomic():
+    """Jobs that run in parallel share the cache folder. One job re-writing a force array while another loads it ended in an EOFError; the writer now
+    moves a finished file into place, so a reader sees the old or the new file and never half of one. A real force array is re-written many times
+    while another thread loads it."""
+    import threading
+    from multipeptide import atomic
+    src = sorted(glob.glob(os.path.join(ROOT, 'cache', 'forces', '*.npz')))
+    if not src:
+        print('  --  atomic cache writes: skipped (no force arrays in cache/forces on this machine)', flush=True)
+        return
+    X = np.load(src[0])['X']
+    path, errors, done = os.path.join(OUT, 'atomic_force.npz'), [], threading.Event()
+    atomic.write(path, lambda f: np.savez_compressed(f, X=X))
+
+    def writer():
+        for _ in range(60):
+            atomic.write(path, lambda f: np.savez_compressed(f, X=X))
+        done.set()
+    t = threading.Thread(target=writer)
+    t.start()
+    reads = 0
+    while not done.is_set():
+        try:
+            assert np.array_equal(np.load(path)['X'], X, equal_nan=True)         # masked residues are NaN
+            reads += 1
+        except Exception as e:                                         # EOFError / BadZipFile / ValueError on a torn file
+            errors.append(repr(e))
+    t.join()
+    assert not errors and reads > 0 and not glob.glob(path + '.*.tmp'), (errors[:3], reads)
+    print(f'  ok  atomic cache writes: {reads} concurrent reads of a real force array while it was re-written 60 times, none torn; no temp files left', flush=True)
+
+
 def force_table_rows():
     """Every protein of force_all.csv is a system of the real force table, and nothing else was added."""
     if not (os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE)):
@@ -321,6 +353,7 @@ if __name__ == '__main__':
     joint_align_all_pairs()
     force_table_rows()
     study_variants()
+    cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
     print('  ok  inspect: an input feature column is removed from the targets')

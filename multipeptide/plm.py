@@ -5,6 +5,8 @@ import re
 
 import torch
 
+from . import atomic
+
 
 def seq_key(seq):
     return hashlib.md5(seq.encode()).hexdigest()
@@ -27,5 +29,5 @@ def embed_sequences(seqs, model_name, cache_path, log=print):
                 h = net(**enc).last_hidden_state[0][1:-1]
                 assert h.shape[0] == len(s), f'embedding length {h.shape[0]} != sequence length {len(s)}'
                 cache[seq_key(s)] = h.cpu().half()
-        torch.save(cache, cache_path)
+        atomic.write(cache_path, lambda f: torch.save(cache, f))
     return cache

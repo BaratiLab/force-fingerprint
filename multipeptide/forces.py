@@ -15,6 +15,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from . import atomic
 from .structure import AA3
 
 RES3 = {**AA3, 'HSD': 'H', 'HSE': 'H', 'HSP': 'H', 'HID': 'H', 'HIE': 'H', 'HIP': 'H', 'CYX': 'C', 'CYM': 'C', 'ASH': 'D', 'GLH': 'E', 'LYN': 'K'}
@@ -117,7 +118,7 @@ def prepare(df, cols, structs, cfg, log=print):
             else:
                 st_tag = hashlib.md5(h['seq'].encode()).hexdigest()[:8]
                 path = os.path.join(outdir, f'{pid}_{tag}_{st_tag}.npz')
-                np.savez_compressed(path, X=X)
+                atomic.write(path, lambda f: np.savez_compressed(f, X=X))
                 status = 'aligned' if n_ok == n_st == n_md else 'aligned, partly masked'
         why[status] = why.get(status, 0) + 1
         rows.append(dict(protein_id=pid, force_residues=n_md, structure_residues=n_st, matched=n_ok, status=status))

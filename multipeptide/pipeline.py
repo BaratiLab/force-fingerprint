@@ -173,7 +173,7 @@ def fit(model, name, params, epochs, loss_fn, val_use, loaders, targets, cfg, de
         for b in tr_l:
             bd = to_dev(b, dev)
             gid = torch.tensor([hash(g) % (2 ** 31) for g in b['groups']], device=dev)
-            loss, parts = loss_fn(model, bd, gid, ep)
+            loss, parts = loss_fn(model, bd, gid)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.grad is not None], 1.0)
@@ -203,7 +203,7 @@ def fit_teacher(model, tk, loaders, targets, cfg, dev, log, freeze=True):
     When freeze=True (struct/force), those modules are frozen afterwards. Seq is warmed up but never frozen."""
     params = [p for m in teacher_modules(model, tk) for p in m.parameters()]
 
-    def loss_fn(m_, bd, gid, ep):
+    def loss_fn(m_, bd, gid):
         out = m_(bd, use=(tk,))
         lu = expert_loss(out, bd, targets, only=(tk,))
         return lu, [0.0, 0.0, lu.item()]
@@ -227,7 +227,7 @@ def fit_joint(model, loaders, targets, cfg, dev, log):
     params = [p for p in model.parameters() if p.requires_grad]
     log(f'[joint] aligning modalities {list(model.mods)} for up to {epochs} epochs (full pairwise InfoNCE)')
 
-    def loss_fn(m_, bd, gid, ep):
+    def loss_fn(m_, bd, gid):
         out = m_(bd)
         lu = expert_loss(out, bd, targets)
         la = align_loss(out, gid)
@@ -379,7 +379,7 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     # ---- phase B: distill into the seq deploy path with full pairwise joint alignment
     gain_l1 = l_.get('gain_l1', 0.0) if model.residual else 0.0
 
-    def student_loss(m_, bd, gid, ep):
+    def student_loss(m_, bd, gid):
         out = m_(bd)
         lt = task_loss(out, bd, targets)
         la = align_loss(out, gid) if l_['lambda_align'] > 0 else lt * 0
