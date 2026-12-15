@@ -5,11 +5,12 @@ annotations), with no filtering. The table's own split column is ignored: the pr
 code, and every variant sees the same proteins and splits. Structures: local files, then AlphaFold DB.
 
 Main test: sequence + structure + force with contrastive alignment AND the residual head together (cr_struct_force). Every other variant is an
-ablation of it (remove contrastive, remove force, remove structure, remove both).
+ablation of it (remove contrastive, remove the residual head, remove force, remove structure, remove both).
 
 Models (every one trained with the sizes of config.yaml; the graph networks of structure and force are 256 wide, 8 layers)
   main        cr_struct_force   sequence + structure + force   contrastive (all 3 pairs) + residual head
   ablations   res_struct_force  sequence + structure + force   residual head only            (removes the contrastive term)
+              con_struct_force  sequence + structure + force   contrastive (all 3 pairs), gated head, no residual head   (removes the residual head)
               cr_struct         sequence + structure           contrastive + residual         (removes force)
               cr_force          sequence + force               contrastive + residual         (removes structure)
               res_struct        sequence + structure           residual head only
@@ -59,8 +60,10 @@ COMMON = [
     'structure.domains=false',
     'structure.sources=[file,alphafold]', 'structure.min_plddt=0', 'structure.min_coverage=0',
     'forces.require=false', 'forces.min_coverage=0',
-    'model.head=residual', 'loss.gain_l1=0.001', 'train.teacher_dropout=0.5',
+    'train.teacher_dropout=0.5',
 ]
+RESIDUAL = ['model.head=residual', 'loss.gain_l1=0.001']                       # every variant but the contrastive-only one adds the extra scores with the residual head
+GATED = ['model.head=gated']                                                  # contrastive-only: the earlier head (a learned mix of the scores and an interaction layer)
 # Contrastive variants keep phase J and the alignment term of config.yaml (run() checks that they are on); residual-only variants switch both
 # off, so a teacher reaches the sequence path only through the task loss and the residual gains.
 NO_CONTRASTIVE = ['train.joint_epochs=0', 'loss.lambda_align=0']
@@ -72,6 +75,7 @@ BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
 VARIANTS = {
     'cr_struct_force':     ('on', True, BOTH, True),                           # MAIN TEST
     'res_struct_force':    ('on', True, BOTH, False),
+    'con_struct_force':    ('on', True, BOTH, True),                           # contrastive without the residual head
     'cr_struct':           ('on', False, STRUCT, True),
     'cr_force':            ('on', True, FORCE, True),
     'res_struct':          ('on', False, STRUCT, False),
@@ -85,7 +89,8 @@ VARIANTS = {
 }
 
 MAIN = 'cr_struct_force'
-ARMS = ['cr_struct_force', 'res_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
+CONTRASTIVE_ONLY = {'con_struct_force'}
+ARMS = ['cr_struct_force', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 
@@ -142,7 +147,7 @@ def main():
             if not (a.skip_train and os.path.exists(os.path.join(d, 'per_target', TARGET, 'results.json'))):
                 structure, uses_force, extra, contrastive = VARIANTS[name]
                 run([py, 'mp.py', 'train', *common, '--structure', structure, *(['--force-tsv', tsv] if uses_force else []), '--out', d,
-                     '--set', *sets, f'train.seed={seed}', *extra, *([] if contrastive else NO_CONTRASTIVE)], dry)
+                     '--set', *sets, f'train.seed={seed}', *(GATED if name in CONTRASTIVE_ONLY else RESIDUAL), *extra, *([] if contrastive else NO_CONTRASTIVE)], dry)
 
     # 2. one protein set and split for everything that follows: identical across variants and seeds
     table_used, test_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'test_proteins.csv')

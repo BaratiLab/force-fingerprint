@@ -1,7 +1,7 @@
 """Does force add anything beyond sequence and structure? Paired comparison of the arms on the same test proteins.
 
 Main test: sequence+structure+force with contrastive alignment and the residual head together (`cr_struct_force`). The other arms are its ablations:
-remove the contrastive term (`res_struct_force`), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the
+remove the contrastive term (`res_struct_force`), remove the residual head (`con_struct_force`: contrastive alignment with the gated head), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the
 residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models (`struct_only`, `force_only`): single-input baselines next to `seq_only`, each trained alone on the labels and scored without the sequence. Each arm is given every modality it was trained with at inference (the inputs come from
 analyze_modalities.py). Arms whose runs are missing are left out.
 
@@ -29,6 +29,7 @@ from multipeptide.targets import metrics  # noqa: E402
 
 ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+structure+force'),
         'seq+struct+force, residual': ('res_struct_force', 'sequence+structure+force'),
+        'seq+struct+force, contrastive': ('con_struct_force', 'sequence+structure+force'),
         'seq+struct, contrastive+residual': ('cr_struct', 'sequence+structure'),
         'seq+force, contrastive+residual': ('cr_force', 'sequence+force'),
         'seq+struct, residual': ('res_struct', 'sequence+structure'),
@@ -41,7 +42,8 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
 MAIN = 'seq+struct+force, contrastive+residual'
 # (arm, reference); the first two are the main test (the full model against force removed, and against sequence only), then the ablations
 PAIRS = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
-         (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+force, contrastive+residual'),
+         (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
+         ('seq+struct+force, contrastive', 'seq+struct+force, residual'), ('seq+struct+force, contrastive', 'sequence'),
          ('seq+struct, contrastive+residual', 'sequence'), ('seq+force, contrastive+residual', 'sequence'),
          ('seq+struct, contrastive+residual', 'seq+struct, residual'), ('seq+force, contrastive+residual', 'seq+force, residual'),
          ('seq+struct+force, residual', 'seq+struct, residual'), ('seq+struct+force, residual', 'sequence'),

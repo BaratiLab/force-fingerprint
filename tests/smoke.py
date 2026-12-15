@@ -286,7 +286,7 @@ def split_independent_of_seed():
 def study_variants():
     """The study's commands, from a dry run: the main test (three inputs, contrastive + residual) is first and keeps the contrastive term and phase J;
     the residual-only ablations switch both off; every variant is in the comparison."""
-    from force_modality.run_study import ARMS, MAIN, VARIANTS
+    from force_modality.run_study import ARMS, CONTRASTIVE_ONLY, MAIN, VARIANTS
     r = subprocess.run([sys.executable, 'force_modality/run_study.py', '--table', 'unused.csv', '--tsv', 'unused.tsv', '--out', os.path.join(OUT, 'study_dry'),
                         '--seeds', '0', '--dry-run'], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
@@ -295,9 +295,10 @@ def study_variants():
     for name, cmd in zip(ARMS, cmds):
         off = 'loss.lambda_align=0' in cmd and 'train.joint_epochs=0' in cmd
         assert off != VARIANTS[name][3], f'{name}: contrastive must be {"on" if VARIANTS[name][3] else "off"}'
-        assert 'model.head=residual' in cmd, f'{name}: every variant uses the residual head'
+        head = 'gated' if name in CONTRASTIVE_ONLY else 'residual'
+        assert f'model.head={head}' in cmd and f'model.head={"residual" if head == "gated" else "gated"}' not in cmd, f'{name}: head must be {head}'
     assert 'train.teachers=[struct,force]' in cmds[0] and 'loss.lambda_align=0' not in cmds[0], 'main test: both teachers, contrastive on'
-    print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, one-input or sequence-only', flush=True)
+    print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, contrastive-only (gated head), one-input or sequence-only', flush=True)
 
 
 def cache_writes_are_atomic():
@@ -423,6 +424,11 @@ if __name__ == '__main__':
         assert joint and all(m in joint[0] for m in ('seq', 'struct', 'force')), 'three-input contrastive: phase J must align seq, struct and force\n' + out[-1500:]
         assert "freeze=['struct', 'force']" in out and 'teacher weights identical after phase B (frozen)' in out, out[-1500:]
         show('F  sequence + structure + force, contrastive (3 pairs) + residual', f3)
+        f4, out = train('F_three_gated', fargs, sets=['data.min_label_count=3', 'model.head=gated', 'train.teachers=[struct,force]',
+                                                      'structure.as_modality=true', 'loss.lambda_align=1.0', 'train.joint_epochs=1'], csv=sub, stdin=subprocess.DEVNULL)
+        joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
+        assert joint and all(m in joint[0] for m in ('seq', 'struct', 'force')), 'contrastive-only: phase J must align seq, struct and force\n' + out[-1500:]
+        show('F  sequence + structure + force, contrastive (3 pairs), gated head (no residual head)', f4)
         os.remove(link)                                                     # the deployed sequence path must not need the force table
         predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
         r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)
