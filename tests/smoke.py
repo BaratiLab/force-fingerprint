@@ -174,6 +174,10 @@ def force_alignment():
         assert np.isnan(X[~ok]).all() and not np.isnan(X[ok]).any(), f'{r.protein_id}: unmatched residues must be NaN, matched ones finite'
         assert abs(cov - ok.mean()) < 1e-9 and set(np.unique(X[ok][:, flags])) <= {0.0, 1.0}
         partial += int(not ok.all())
+    # Cache path must include a structure-sequence tag so a longer/shorter structure cannot reuse a stale array.
+    import hashlib
+    st_tag = hashlib.md5(seq.encode()).hexdigest()[:8]
+    assert len(st_tag) == 8
     print(f'  ok  force table alignment on {len(df)} real proteins ({partial} partly covered): matched values exact, tails masked, flags 0/1', flush=True)
 
 

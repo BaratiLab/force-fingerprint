@@ -11,5 +11,5 @@ Design, variants, phases and how to read the score table: [`docs/ARCHITECTURE.md
 | `export_gains.py` | residual gain of every GO term |
 
 ```bash
-bash force_modality/run_study.sh        # SEEDS="0 1 2 3 4" for five seeds; results: runs/study/comparison/comparison.md (copied to force_modality/out/)
+bash force_modality/run_study.sh        # default SEEDS="0 1 2"; override e.g. SEEDS="0 1 2 3 4". Results: runs/study/comparison/comparison.md (copied to force_modality/out/)
 ```

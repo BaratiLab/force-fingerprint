@@ -98,6 +98,8 @@ def prepare(df, cols, structs, cfg, log=print):
     data, names = load(fc)
     outdir = os.path.join(cfg['data']['cache_dir'], 'forces')
     os.makedirs(outdir, exist_ok=True)
+    # Channel/table tag (shared). Per-protein file names also include a hash of the structure
+    # sequence so a change of structure source/length cannot reuse a stale array of the wrong L.
     tag = hashlib.md5(('|'.join(names) + str(fc.get('suffix')) + str(fc.get('groups')) + os.path.abspath(fc['tsv'])).encode()).hexdigest()[:8]
     files, why, rows = [], {}, []
     for i, r in df.iterrows():
@@ -113,7 +115,8 @@ def prepare(df, cols, structs, cfg, log=print):
             if cov <= 0 or cov < fc.get('min_coverage', 0.6):         # never an array without a single matched residue
                 status = 'low coverage'
             else:
-                path = os.path.join(outdir, f'{pid}_{tag}.npz')
+                st_tag = hashlib.md5(h['seq'].encode()).hexdigest()[:8]
+                path = os.path.join(outdir, f'{pid}_{tag}_{st_tag}.npz')
                 np.savez_compressed(path, X=X)
                 status = 'aligned' if n_ok == n_st == n_md else 'aligned, partly masked'
         why[status] = why.get(status, 0) + 1
