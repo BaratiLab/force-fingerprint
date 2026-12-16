@@ -9,8 +9,13 @@ missing are left out. Three more arms change the contrastive term of the main te
 and force (`cr_struct_force_w03`, `cr_struct_force_w01`: influence 0.3 and 0.1; 0 is `res_struct_force`, 1 is the main test). Two controls train with the
 force rows of every protein shuffled (`res_force_shuf`, `cr_struct_force_shuf`): a gain of a force arm that the shuffled twin also shows is not force.
 Four more arms, each one change of the residual-only arm or the main test, are compared when present: the gains learned on cross-fitted teacher scores
-(`res_struct_force_oof`, `cr_struct_force_oof`), the epoch picked on every input (`res_struct_force_selall`), and the graph networks given the amino-acid
-type of every residue (`res_struct_force_aa`, `struct_aa_only`, `force_aa_only`).
+(`res_struct_force_oof`, `cr_struct_force_oof`), the epoch picked on every input (`res_struct_force_selall`), and the encoders given the amino-acid type
+(`res_struct_force_aa`, `struct_aa_only`, `force_aa_only`).
+
+Two arms swap the pooled structure and force encoders for the 256-wide graph networks of the earlier studies (`res_struct_force_graph`, `cr_struct_force_graph`).
+`res_lc` replaces force by the protein's length and amino-acid composition: a force arm counts only if it beats it. The probes (`probe_*`, written by
+pooled_probe.py) are logistic regressions on per-protein summaries fitted on the same training proteins: `probe_esm` is the floor for the sequence model, and
+`probe_esm_force` against `probe_esm_lc` asks the force question at a size the data can fit.
 
 Late fusion is the baseline with no joint training at all: the three single-input runs are blended as z = z_sequence + w_structure z_structure +
 w_force z_force (z = logit of the predicted probability), the weights fitted on the validation proteins only (two numbers). If the structure and force
@@ -27,18 +32,26 @@ value of the seed-averaged difference after Holm's correction within its table (
 --runs takes one study folder, or the folders of a K-fold cross-validation (run_study.py --folds): the test proteins of the folds are pooled, so every
 protein is a test protein once and the intervals are narrower. The GO terms are those every fold keeps.
 
-The key comparison is the full model against the same model without force (`cr_struct_force` against `cr_struct`).
+What is compared. The aim is to make the sequence model better, so the first question is TEACHING: is the sequence-only prediction of a model trained with
+structure and force better than that of a model trained without them? Every arm trained with extra inputs is therefore also scored as it is deployed, with
+the sequence alone (`[deployed: sequence only]`), and the two primary comparisons are of that kind: the main test deployed against `seq_only`, and against
+the same model trained with structure only (what force adds to the teaching). The second question is FUSION: does having the inputs at inference help?
+Those are the all-inputs rows against `seq_only`; the residual head acts only there, since its gain terms are zero when the inputs are absent. They are
+exploratory. A third table says whether the contrastive alignment itself works: the cross-modal retrieval of the contrastive arms on their test proteins,
+read from the training runs, next to chance and next to the length-only baseline.
 
   python force_modality/compare_arms.py --runs runs/study --seeds 0 1 2 --out runs/study/comparison
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
 import numpy as np
 import pandas as pd
+import yaml
 from scipy.optimize import minimize
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -61,26 +74,50 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         # the sequence
         'structure only': ('struct_only', 'structure'),
         'force only': ('force_only', 'force'),
-        # extensions: the gains learned on cross-fitted teacher scores, the epoch picked on every input, the graph networks given the amino-acid type
+        # extensions: the gains learned on cross-fitted teacher scores, the epoch picked on every input, the encoders given the amino-acid type
         'seq+struct+force, residual, cross-fitted': ('res_struct_force_oof', 'sequence+structure+force'),
         'seq+struct+force, contrastive+residual, cross-fitted': ('cr_struct_force_oof', 'sequence+structure+force'),
         'seq+struct+force, residual, epoch picked on all inputs': ('res_struct_force_selall', 'sequence+structure+force'),
         'seq+struct+force, residual, residue type': ('res_struct_force_aa', 'sequence+structure+force'),
         'structure + residue type only': ('struct_aa_only', 'structure'),
         'force + residue type only': ('force_aa_only', 'force'),
-        # controls: trained with every protein's force rows in random order
+        # the graph networks of the earlier studies in place of the pooled encoders
+        'seq+struct+force, residual, graph networks': ('res_struct_force_graph', 'sequence+structure+force'),
+        'seq+struct+force, contrastive+residual, graph networks': ('cr_struct_force_graph', 'sequence+structure+force'),
+        # controls: trained with every protein's force rows in random order, and with the chain's length and composition in place of force
         'seq+struct+force, contrastive+residual, force shuffled': ('cr_struct_force_shuf', 'sequence+structure+force'),
-        'seq+force, residual, force shuffled': ('res_force_shuf', 'sequence+force')}
+        'seq+force, residual, force shuffled': ('res_force_shuf', 'sequence+force'),
+        'seq+length+composition, residual': ('res_lc', 'sequence+force'),
+        # probes (pooled_probe.py): logistic regressions on per-protein summaries, fitted on the same training proteins
+        'probe: length+composition': ('probe_lc', 'probe'),
+        'probe: force': ('probe_force', 'probe'),
+        'probe: ESM-2': ('probe_esm', 'probe'),
+        'probe: ESM-2 + length+composition': ('probe_esm_lc', 'probe'),
+        'probe: ESM-2 + force': ('probe_esm_force', 'probe')}
 MAIN = 'seq+struct+force, contrastive+residual'
+# Every arm trained with extra inputs is also scored as it is deployed, with the sequence alone: the teaching question (the all-inputs rows are the fusion question).
+DEPLOYED = ' [deployed: sequence only]'
+for _name, (_variant, _infer) in list(ARMS.items()):
+    if _infer.startswith('sequence+'):
+        ARMS[_name + DEPLOYED] = (_variant, 'sequence')
+D = DEPLOYED
 # Late fusion of the single-input runs (no joint training): arm -> the single-input arms it blends, sequence first.
 LATE = {'late fusion seq+struct': ('sequence', 'structure only'),
         'late fusion seq+force': ('sequence', 'force only'),
         'late fusion seq+struct+force': ('sequence', 'structure only', 'force only')}
 LATE_ALL = 'late fusion seq+struct+force'
-# The two primary comparisons are fixed in advance: the full model against the same model without force, and against sequence only. Every other
-# pair is exploratory (ablations, baselines, controls): many intervals are drawn at 95%, so one of them may exclude zero by chance alone (see p_holm).
-PRIMARY = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence')]
-PAIRS = [*PRIMARY,
+# The two primary comparisons are fixed in advance and are about teaching: the main test, deployed with the sequence alone, against the sequence-only
+# model, and against the same model trained with structure only (what force adds). Every other pair is exploratory (fusion at inference, ablations, baselines,
+# controls): many intervals are drawn at 95%, so one of them may exclude zero by chance alone (see p_holm).
+PRIMARY = [(MAIN + D, 'sequence'), (MAIN + D, 'seq+struct, contrastive+residual' + D)]
+TEACHING = [(MAIN + D, 'seq+struct+force, residual' + D), ('seq+struct+force, residual' + D, 'sequence'),
+            ('seq+struct, contrastive+residual' + D, 'sequence'), ('seq+force, contrastive+residual' + D, 'sequence'),
+            ('seq+struct, contrastive+residual' + D, 'seq+struct, residual' + D), ('seq+force, contrastive+residual' + D, 'seq+force, residual' + D),
+            ('seq+struct+force, contrastive' + D, 'sequence'), ('seq+struct+force, cube+residual' + D, 'sequence'), ('seq+struct+force, cube+residual' + D, MAIN + D),
+            ('seq+struct+force, contrastive 0.3+residual' + D, MAIN + D), ('seq+struct+force, contrastive 0.1+residual' + D, MAIN + D),
+            (MAIN + D, 'seq+struct+force, contrastive+residual, force shuffled' + D), ('seq+force, residual' + D, 'seq+length+composition, residual' + D),
+            ('seq+struct+force, contrastive+residual, graph networks' + D, MAIN + D), (MAIN + D, 'probe: ESM-2')]
+PAIRS = [*PRIMARY, *TEACHING, (MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
          (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
          ('seq+struct+force, contrastive', 'seq+struct+force, residual'), ('seq+struct+force, contrastive', 'sequence'),
          ('seq+struct, contrastive+residual', 'sequence'), ('seq+force, contrastive+residual', 'sequence'),
@@ -94,6 +131,11 @@ PAIRS = [*PRIMARY,
          (LATE_ALL, 'sequence'), ('late fusion seq+struct', 'sequence'), ('late fusion seq+force', 'sequence'), (MAIN, LATE_ALL),
          ('seq+struct+force, residual', LATE_ALL),
          ('seq+force, residual', 'seq+force, residual, force shuffled'), (MAIN, 'seq+struct+force, contrastive+residual, force shuffled'),
+         ('seq+force, residual', 'seq+length+composition, residual'), ('seq+length+composition, residual', 'sequence'),
+         ('seq+struct+force, residual, graph networks', 'seq+struct+force, residual'), ('seq+struct+force, contrastive+residual, graph networks', MAIN),
+         ('seq+struct+force, residual, graph networks', 'sequence'),
+         ('sequence', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2 + length+composition'),
+         ('probe: ESM-2 + length+composition', 'probe: ESM-2'), ('probe: force', 'probe: length+composition'), (MAIN, 'probe: ESM-2 + force'),
          ('seq+struct+force, residual, cross-fitted', 'seq+struct+force, residual'), ('seq+struct+force, residual, cross-fitted', 'sequence'),
          ('seq+struct+force, contrastive+residual, cross-fitted', MAIN), ('seq+struct+force, contrastive+residual, cross-fitted', 'sequence'),
          ('seq+struct+force, residual, epoch picked on all inputs', 'seq+struct+force, residual'),
@@ -128,6 +170,30 @@ def fit_weights(z_base, z_extra, y, l2=1e-2):
         p = 1 / (1 + np.exp(-z))
         return np.mean(np.logaddexp(0, z) - t * z) + 0.5 * l2 * w @ w, Z.T @ (p - t) / len(t) + l2 * w
     return minimize(f, np.zeros(Z.shape[1]), jac=True, method='L-BFGS-B').x
+
+
+def alignment_rows(runs, seeds, arms_in):
+    """Does the contrastive alignment work on proteins it was not trained on? For every contrastive variant (loss.lambda_align > 0 with a joint phase) the
+    cross-modal retrieval on the test proteins, which training writes into results.json, averaged over folds and seeds: R1 = the share of proteins whose
+    own structure / force is the nearest of all test proteins, next to chance (1/n), the same among candidates of similar length, and the length-only baseline."""
+    keys = ['n', 'R1', 'chance_R1', 'R1_length_matched', 'chance_R1_length_matched', 'length_only_R1', 'cos_positive', 'cos_negative']
+    rows = []
+    for variant in dict.fromkeys(v for v, _ in arms_in.values()):
+        acc = {}
+        for d in runs:
+            for s in seeds:
+                run = os.path.join(d, f'seed{s}', variant)
+                cfg_path, res_path = os.path.join(run, 'config.yaml'), os.path.join(run, 'per_target', 'go_terms', 'results.json')
+                if not (os.path.exists(cfg_path) and os.path.exists(res_path)):
+                    continue
+                cfg = yaml.safe_load(open(cfg_path))
+                if not (cfg['loss']['lambda_align'] > 0 and cfg['train']['joint_epochs'] > 0):
+                    continue
+                for pair, v in (json.load(open(res_path))['results']['test'].get('_alignment') or {}).items():
+                    acc.setdefault(pair, []).append(v)
+        for pair, vs in acc.items():
+            rows.append(dict(variant=variant, pair=pair, runs=len(vs), **{k: float(np.mean([v[k] for v in vs if v.get(k) is not None] or [np.nan])) for k in keys}))
+    return pd.DataFrame(rows)
 
 
 def holm(p):
@@ -234,6 +300,8 @@ def main():
             rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=f'mean of {len(a.seeds)}', diff=float(np.mean(point)),
                              ci_low=lo, ci_high=hi, verdict=verdict(lo, hi), p_holm=boot_p(avg)))
     res = pd.DataFrame(rows)
+    align = alignment_rows(a.runs, a.seeds, arms_in)
+    align.to_csv(os.path.join(a.out, 'alignment.csv'), index=False)
     for m in METRICS:                                                                  # Holm within each table: primary and exploratory separately
         for prim in (True, False):
             sel = (res.metric == m) & res.seed.str.startswith('mean') & (res.primary == prim)
@@ -246,8 +314,12 @@ def main():
     with open(os.path.join(a.out, 'comparison.md'), 'w') as f:
         f.write(f'{len(ids)} test proteins ({len(a.runs)} fold(s)), {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')
         f.write('Every arm (mean and standard deviation over seeds); fmax_valthr uses the threshold chosen on the validation proteins:\n\n' + mean.to_string() + '\n\n')
-        f.write('Primary comparisons (fixed in advance), arm minus reference, seed average with 95% paired-bootstrap interval; p_holm: Holm-adjusted bootstrap p value:\n\n' + primary.to_string(index=False) + '\n\n')
-        f.write('Exploratory comparisons (ablations, baselines, late fusion, controls; Holm-adjusted over this table, so read a lone gain with care):\n\n' + other.to_string(index=False) + '\n\n')
+        f.write('Primary comparisons (fixed in advance; the deployed sequence-only model, so teaching), arm minus reference, seed average with 95% paired-bootstrap interval; p_holm: Holm-adjusted bootstrap p value:\n\n' + primary.to_string(index=False) + '\n\n')
+        f.write('Exploratory comparisons (teaching ablations, fusion at inference, baselines, late fusion, controls; Holm-adjusted over this table, so read a lone gain with care):\n\n' + other.to_string(index=False) + '\n\n')
+        if len(align):
+            f.write('Cross-modal retrieval of the contrastive arms on their test proteins (mean over folds and seeds). R1: the own structure / force is the nearest of all test proteins; '
+                    'chance_R1: 1/n; the length-matched columns restrict the candidates to proteins of similar length (the honest number: length alone identifies a protein); '
+                    'length_only_R1: ranking by length alone:\n\n' + align.drop(columns='runs').round(3).to_string(index=False) + '\n\n')
         f.write('Per seed:\n\n' + res[~res.seed.str.startswith('mean')].drop(columns='p_holm').round(3).to_string(index=False) + '\n')
     print(open(os.path.join(a.out, 'comparison.md')).read())
 

@@ -38,19 +38,25 @@ seq_encoder:                 # frozen ESM-2 residue embeddings -> small transfor
   layers: 2
   heads: 8
 
+# Structure and force encoders. kind: pooled = per-protein statistics (mean, std, 10% / 90% quantiles over the residues) read by a small MLP, thousands of
+# weights: the size 400 training proteins can fit. kind: graph = message passing on the residue contact graph (millions of weights; set dim 256 and
+# layers 8 for the size of the earlier studies, kept as the "graph" ablation of the study). `dim` is the width of either.
 struct_encoder:
-  dim: 256
-  heads: 8
+  kind: pooled
+  dim: 64
+  heads: 8                   # graph only, from here to max_dist
   layers: 8
   k_neighbors: 24
   cutoff: 10.0
   rbf: 16
   max_dist: 20.0
-  residue_type: false        # true = the residue's amino-acid type is an input too (embedding). The network then reads the sequence of the structure's chain, so it is no longer an independent view: needs loss.lambda_align=0 (residual head only)
+  residue_type: false        # true = the amino-acid type of the chain is an input too (a graph: an embedding per residue; pooled: the composition). The network then reads the sequence of the structure's chain, so it is no longer an independent view: needs loss.lambda_align=0 (residual head only)
 
-force_encoder:               # size of the force-fingerprint teacher/student (per-residue array groups; same message passing as struct_encoder). Scaled to match struct.
-  dim: 256
-  layers: 8
+force_encoder:               # the force-fingerprint teacher/student (per-residue arrays of the force table)
+  kind: pooled
+  dim: 64
+  stats: [mean, std, p10, p90]   # pooled only: what is taken of each channel over the residues; 'length' and 'composition' (of the structure's chain) add inputs that do not depend on the force values: with only those two it is the length + composition control
+  layers: 8                  # graph only
   heads: 8
   residue_type: false        # as for struct_encoder: the amino-acid type is an input; residual head only
 

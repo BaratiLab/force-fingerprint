@@ -236,6 +236,117 @@ class ArrayEncoder(nn.Module):
         return out if self.vec is None else out + self.vec(f['vec'])
 
 
+# ----------------------------------------------------------------------------- pooled encoders (no message passing)
+POOL_STATS = ('mean', 'std', 'p10', 'p90')
+LENGTH_REF, COMPOSITION_SCALE = 256.0, 10.0           # length enters as log2(n / 256); amino-acid fractions (about 0.05 each) are scaled to about 0.5
+
+
+def masked_stats(x, m, stats=POOL_STATS):
+    """x [B, L, C] values, m [B, L] the residues that count -> [B, len(stats) * C]: the mean, standard deviation and 10% / 90% quantiles of every channel over
+    the counted residues, in the order of `stats`. A protein with no counted residue gives zeros."""
+    if not stats:
+        return x.new_zeros(x.shape[0], 0)
+    mf = m.unsqueeze(-1).to(x.dtype)
+    n = m.sum(1, keepdim=True).clamp(min=1).to(x.dtype)
+    mean = (x * mf).sum(1) / n
+    out = {'mean': mean}
+    if 'std' in stats:
+        out['std'] = (((x - mean.unsqueeze(1)) ** 2 * mf).sum(1) / n).sqrt()
+    if 'p10' in stats or 'p90' in stats:
+        out['p10'], out['p90'] = masked_quantiles(x, m, (0.1, 0.9))
+    return torch.cat([out[k] for k in stats], -1)
+
+
+def masked_quantiles(x, m, qs):
+    """x [B, L, C], m [B, L] -> one [B, C] tensor per q of `qs`: the linearly interpolated quantile of each channel over the counted residues (zeros when
+    none). Sort-based, because torch.nanquantile returns wrong values on the Apple GPU backend."""
+    n = m.sum(1)                                                                 # [B]
+    xs = x.masked_fill(~m.unsqueeze(-1), float('inf')).sort(1).values            # the counted values first, ascending
+    out = []
+    for q in qs:
+        pos = q * (n - 1).clamp(min=0).to(x.dtype)
+        lo, hi = pos.floor().long(), pos.ceil().long()
+        w = (pos - lo.to(x.dtype)).unsqueeze(-1)
+        a, b = (xs.gather(1, i.view(-1, 1, 1).expand(-1, 1, x.shape[2])).squeeze(1) for i in (lo, hi))
+        out.append(torch.where((n > 0).unsqueeze(-1), a + w * (b - a), torch.zeros_like(a)))
+    return out
+
+
+def size_features(smask, saa, length, composition):
+    """[B, length + composition]: log2 of the number of residues of the structure's chain relative to 256, and its amino-acid fractions (N_AA types)."""
+    n = smask.sum(1, keepdim=True).clamp(min=1).float()
+    parts = []
+    if length:
+        parts.append(torch.log2(n / LENGTH_REF))
+    if composition:
+        hist = (F.one_hot(saa.clamp(max=N_AA - 1), N_AA).float() * smask.unsqueeze(-1)).sum(1)
+        parts.append(COMPOSITION_SCALE * hist / n)
+    return torch.cat(parts, -1) if parts else n.new_zeros(smask.shape[0], 0)
+
+
+def residue_descriptors(xyz, mask):
+    """Per-residue, SE(3)-invariant descriptors of a CA trace, all of order 1: the 4 backbone angle / torsion features, the CA neighbours within 8 and
+    12 A (sequence separation > 2, divided by 16 and 32), and the distance from the centroid in units of the radius of gyration.
+    -> ([B, L, 7], radius of gyration [B, 1])."""
+    B, L, _ = xyz.shape
+    mf = mask.unsqueeze(-1).float()
+    n = mf.sum(1).clamp(min=1)
+    rad = (xyz - (xyz * mf).sum(1, keepdim=True) / n.unsqueeze(1)).norm(dim=-1)
+    rg = ((rad ** 2 * mask).sum(1, keepdim=True) / n).sqrt().clamp(min=1e-3)
+    idx = torch.arange(L, device=xyz.device)
+    near = torch.cdist(xyz, xyz).unsqueeze(-1) < torch.tensor([8.0, 12.0], device=xyz.device)                 # [B, L, L, 2]
+    near = near & ((idx[:, None] - idx[None]).abs() > 2)[None, :, :, None] & mask[:, None, :, None]
+    desc = torch.cat([ca_geometry(xyz, mask), near.sum(2).float() / torch.tensor([16.0, 32.0], device=xyz.device), (rad / rg).unsqueeze(-1)], -1) * mf
+    return desc, rg
+
+
+class PooledStructEncoder(nn.Module):
+    """Structure as one short vector: the mean, standard deviation and 10% / 90% quantiles over residues of the CA descriptors (backbone angles, contact
+    counts, radial position), plus the chain's size and compactness, read by a small MLP. There is no message passing, so the network has thousands of
+    weights, not millions: the size that 400 training proteins can fit. Like the graph network it sees geometry only; struct_encoder.residue_type adds
+    the amino-acid composition (then the branch is no longer independent of the sequence: residual head only)."""
+    def __init__(self, g, dropout, view_drop=0.0):
+        super().__init__()
+        self.view_drop, self.typed = view_drop, bool(g.get('residue_type'))
+        dim = g['dim']
+        self.net = nn.Sequential(nn.Linear(4 * 7 + 2 + (N_AA if self.typed else 0), dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim, dim), nn.LayerNorm(dim))
+
+    def forward(self, batch, guide=None):
+        assert guide is None, 'the pooled structure encoder has no domain-guided pooling (structure.domains must be false)'
+        xyz, mask = batch['sxyz'], view_mask(batch['smask'], self.view_drop, self.training)
+        desc, rg = residue_descriptors(xyz, mask)
+        n = mask.sum(1, keepdim=True).clamp(min=1).float()
+        glob = torch.cat([torch.log2(n / LENGTH_REF), rg / (2.2 * n ** 0.38) - 1], -1)                  # size, and compactness (a globular chain has Rg ~ 2.2 n^0.38 A)
+        x = [masked_stats(desc, mask), glob]
+        if self.typed:
+            x.append(size_features(batch['smask'], batch['saa'], False, True))
+        return self.net(torch.cat(x, -1))
+
+
+class PooledArrayEncoder(nn.Module):
+    """Per-residue values from files (the force channels) as one short vector: the statistics `stats` of every channel over the residues that have values
+    (mean, std, p10, p90), read by a small MLP. The extra entries of `stats` replace or add inputs that do not depend on the values: 'length' and
+    'composition' (the size and amino-acid fractions of the structure's chain). With only those two it is the length + composition control of the study.
+    force_encoder.residue_type adds the composition. A protein-level `vec` is appended when the files have one; the residue `prior` is not used."""
+    def __init__(self, st, dim, dropout, stats=POOL_STATS, residue_type=False):
+        super().__init__()
+        self.stats = [x for x in stats if x in POOL_STATS]
+        self.length, self.comp = 'length' in stats, 'composition' in stats or bool(residue_type)
+        unknown = [x for x in stats if x not in (*POOL_STATS, 'length', 'composition')]
+        assert not unknown, f'force_encoder.stats: unknown entries {unknown}; choose from {[*POOL_STATS, "length", "composition"]}'
+        din = len(self.stats) * st['dim'] + int(self.length) + N_AA * int(self.comp) + st['vec_dim']
+        assert din > 0, 'force_encoder.stats selects no input'
+        self.net = nn.Sequential(nn.Linear(din, dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim, dim), nn.LayerNorm(dim))
+
+    def forward(self, f, batch):
+        m = batch['smask'] & f['xmask']
+        m = torch.where(m.any(1, keepdim=True), m, batch['smask'])               # never an all-masked row
+        x = [masked_stats(f['x'], m, self.stats), size_features(batch['smask'], batch['saa'], self.length, self.comp)]
+        if f.get('vec') is not None:
+            x.append(f['vec'])
+        return self.net(torch.cat(x, -1))
+
+
 # ----------------------------------------------------------------------------- heads / model
 class Projection(nn.Module):
     """Residual projection head -> L2-normalised alignment embedding."""
@@ -277,7 +388,12 @@ class MultiPeptide(nn.Module):
         self.enc['seq'] = SeqEncoder(s['dim'], s['layers'], s['heads'], m['dropout'], s['plm_dim'], view_drop=vd)
         dims['seq'] = s['dim']
         if self.struct_modality:
-            self.enc['struct'] = StructEncoder(g, m['dropout'], dd if self.dom is not None else None, view_drop=vd, ckpt=tr.get('grad_checkpoint', False))
+            assert g.get('kind', 'graph') in ('graph', 'pooled'), f"struct_encoder.kind must be 'graph' or 'pooled', got {g.get('kind')!r}"
+            if g.get('kind', 'graph') == 'pooled':
+                assert self.dom is None, 'the pooled structure encoder has no domain-guided pooling: structure.domains must be false'
+                self.enc['struct'] = PooledStructEncoder(g, m['dropout'], view_drop=vd)
+            else:
+                self.enc['struct'] = StructEncoder(g, m['dropout'], dd if self.dom is not None else None, view_drop=vd, ckpt=tr.get('grad_checkpoint', False))
             dims['struct'] = g['dim']
         fe = cfg.get('force_encoder') or {}                        # size of the per-residue array encoders (force fingerprints); tabular groups use feature_dim
         for name, st in self.fstates.items():
@@ -288,8 +404,12 @@ class MultiPeptide(nn.Module):
                 self.enc[name], dims[name] = TabularEncoder(2 * st['dim'], fdim, m['head_dropout']), fdim
             else:
                 dims[name] = fe.get('dim', fdim)
-                self.enc[name] = ArrayEncoder(st, dims[name], g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4),
-                                              ckpt=tr.get('grad_checkpoint', False), residue_type=bool(fe.get('residue_type')))
+                assert fe.get('kind', 'graph') in ('graph', 'pooled'), f"force_encoder.kind must be 'graph' or 'pooled', got {fe.get('kind')!r}"
+                if fe.get('kind', 'graph') == 'pooled':
+                    self.enc[name] = PooledArrayEncoder(st, dims[name], m['head_dropout'], fe.get('stats') or POOL_STATS, bool(fe.get('residue_type')))
+                else:
+                    self.enc[name] = ArrayEncoder(st, dims[name], g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4),
+                                                  ckpt=tr.get('grad_checkpoint', False), residue_type=bool(fe.get('residue_type')))
         self.mods = tuple(dims)
         self.dims = dims
         self.proj = nn.ModuleDict({k: Projection(d, m['proj_dim'], m['head_dropout']) for k, d in dims.items()})

@@ -1,5 +1,7 @@
 # Science audit: what the force study can and cannot show, and the changes it calls for
 
+> Status: the teacher size and the evaluation power are addressed in `pooled-teachers-and-oof-evaluation.md` (small pooled encoders by default, the graph networks as ablations, 5-fold cross-validation by default, probes as a floor). The text below describes the study as it was before that change.
+
 ## Goal
 Make the force study answer its question: whether force adds anything to sequence (and to structure) beyond chance. A null result is only
 informative if every arm could have shown an effect.

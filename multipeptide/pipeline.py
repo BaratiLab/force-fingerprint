@@ -392,8 +392,10 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     if cfg['structure'].get('use') and not cfg['structure'].get('as_modality', True):
         log('[structure] as_modality=false: coords loaded for force/geometry only; no structure encoder')
     typed = [k for k in ('struct_encoder', 'force_encoder') if (cfg.get(k) or {}).get('residue_type')]
+    if {'length', 'composition'} & set((cfg.get('force_encoder') or {}).get('stats') or ()):
+        typed.append('force_encoder.stats')
     assert not typed or t_.get('solo') or l_['lambda_align'] == 0, \
-        f'{typed}: residue_type gives the graph network the amino-acid sequence, so aligning it with the sequence encoder is trivial; use it with loss.lambda_align=0 (residual head only)'
+        f'{typed}: these inputs carry the amino-acid sequence of the chain (its types, composition or length), so aligning them with the sequence encoder is trivial; use them with loss.lambda_align=0 (residual head only)'
     assert t_.get('select_on', 'seq') in ('seq', 'all'), f"train.select_on must be 'seq' or 'all', got {t_.get('select_on')!r}"
     loaders = make_loaders(recs, plm, dv, fstates, targets, t_)
     model = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)

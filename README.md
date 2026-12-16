@@ -8,7 +8,7 @@ sequence *and* structure, and ships a model that **needs only a sequence at pred
 ```
  training                                                     prediction (default)
  sequence  --> frozen ESM-2 --> sequence model --\            new sequence --> frozen ESM-2 --> sequence model --> your targets
- structure --> geometry-only graph network -------> contrastive space + per-modality experts
+ structure --> geometry encoder (pooled statistics or graph network) -------> contrastive space + per-modality experts
  (teacher, frozen after its own training)          (structure knowledge is distilled into the sequence model)
 ```
 
@@ -159,11 +159,11 @@ and `_alignment` (how well sequence and structure agree in the shared space, inc
   (B) the sequence side and the heads are trained on the task, with the contrastive term, and with the teachers randomly hidden from the head, so the sequence-only path that is deployed is trained too. Model selection always uses the sequence-only validation score.
 * **Prediction heads:** every modality has its own expert head. `model.head: residual` (default) predicts `E_seq + sum_m gain[term, m] * E_m`, with every gain starting at 0, so training starts from the sequence model and there is no interaction network.
   `model.head: gated` uses per-target softmax gates over the modalities a protein has plus a zero-initialised interaction term. Both keep a gradient flowing to every encoder through the expert losses.
-* **Force fingerprints** (`--force-tsv normalized-features.tsv`): the 20 per-residue MD force features listed in `forces.features` (plus 3 missing-value flags) become a third modality with the same graph network on the structure's contact graph; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+* **Force fingerprints** (`--force-tsv normalized-features.tsv`): the 20 per-residue MD force features listed in `forces.features` (plus 3 missing-value flags) become a third modality: per-protein statistics of the channels read by a small network (`force_encoder.kind: pooled`; `graph` is message passing on the structure's contact graph); see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## 9. Demo results (a code check - not representative of real use)
 
-> Measured with the configuration of that time (gated head, 128-wide 4-layer structure network, InterPro guide on). The defaults have since changed (residual head, 256-wide 8-layer teachers, no InterPro guide, an extra joint phase), so these numbers describe the older configuration and are not reproduced by the current defaults.
+> Measured with the configuration of that time (gated head, 128-wide 4-layer structure network, InterPro guide on). The defaults have since changed (residual head, small pooled structure and force encoders, no InterPro guide, an extra joint phase), so these numbers describe the older configuration and are not reproduced by the current defaults.
 
 > These numbers come from the demo data described in section 2, whose targets (AlphaFold pLDDT, a GO-derived flag, GO terms) are not the kind of property you would actually predict. They show that the pipeline runs and how the controls read; they are not evidence of performance on your data.
 
@@ -178,7 +178,7 @@ Measured on the full 634-protein version of the demo (the bundled one is a 157-p
   Whether structure helps on **your** targets is exactly what `_controls`, `_gates` and `_alignment` in `results.json` will tell you; do not assume it does.
 * One model per target vs one joint model: a single-seed comparison of sequence-only models on the demo favoured one model per target (0.771 vs 0.710 mean, mostly on GO terms). One seed is suggestive, not proof.
 
-## 10. Time and resources (older, smaller configuration - the current 256-wide 8-layer teachers with gradient checkpointing take several times longer; Apple M5; proteins of median ~300 residues; measured on the full 634-protein version of the demo - the bundled one is a 157-protein sample of it - at 386 and 634 rows, larger sizes extrapolated)
+## 10. Time and resources (older, smaller configuration - the 256-wide 8-layer graph encoders (`struct_encoder.kind=graph`) with gradient checkpointing take several times longer, the default pooled encoders far less; Apple M5; proteins of median ~300 residues; measured on the full 634-protein version of the demo - the bundled one is a 157-protein sample of it - at 386 and 634 rows, larger sizes extrapolated)
 
 | model | per epoch | per 1,000 rows |
 |---|---|---|

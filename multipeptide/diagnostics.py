@@ -25,14 +25,16 @@ def alignment_report(acc, tol=0.10):
             k = cand.sum(1)
             use = k >= 3
             rm = np.array([(sim[r, cand[r]] > diag[r]).sum() for r in range(n)])
-            lrank = (-np.abs(lb[None, :] - la[:, None]) > -np.abs(lb - la)[:, None]).sum(1)
+            dl = np.abs(lb[None, :] - la[:, None])
+            better, ties = (dl < np.diag(dl)[:, None]).sum(1), (dl == np.diag(dl)[:, None]).sum(1) - 1       # candidates strictly closer in length / equally close
+            length_only = np.where(better == 0, 1.0 / (1 + ties), 0.0).mean()                               # ties are broken at random, not in the true match's favour
             off = ~np.eye(n, dtype=bool)
             out[f'{a}-{b}'] = dict(
                 n=n,
                 R1=float((rank < 1).mean()), R5=float((rank < 5).mean()), chance_R1=1.0 / n,
                 R1_length_matched=float((rm[use] < 1).mean()) if use.any() else None,
                 chance_R1_length_matched=float((1.0 / k[use]).mean()) if use.any() else None,
-                length_only_R1=float((lrank < 1).mean()),
+                length_only_R1=float(length_only),
                 cos_positive=float(diag.mean()), cos_negative=float(sim[off].mean()),
                 # Wang & Isola (2020): alignment = E||z_a - z_b||^2 over positives (lower is better, 0..4);
                 # uniformity = log E exp(-2||z - z'||^2) per modality (lower = more uniform on the sphere, i.e. less collapse);

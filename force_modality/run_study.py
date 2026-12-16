@@ -7,7 +7,8 @@ code, and every variant sees the same proteins and splits. Structures: local fil
 Main test: sequence + structure + force with contrastive alignment AND the residual head together (cr_struct_force). Every other variant is an
 ablation of it (remove contrastive, remove the residual head, remove force, remove structure, remove both).
 
-Models (every one trained with the sizes of config.yaml; the graph networks of structure and force are 256 wide, 8 layers)
+Models (every one trained with the settings of config.yaml: the structure and force encoders are the small pooled ones, per-protein statistics read by an
+MLP of a few thousand weights; the graph networks of the earlier studies are the `_graph` ablations)
   main        cr_struct_force   sequence + structure + force   contrastive (all 3 pairs) + residual head
   ablations   res_struct_force  sequence + structure + force   residual head only            (removes the contrastive term)
               cube_struct_force sequence + structure + force   three-way contrastive (loss.align=cube) + residual head   (replaces the 3 pair terms by one three-way term)
@@ -17,15 +18,19 @@ Models (every one trained with the sizes of config.yaml; the graph networks of s
               cr_force          sequence + force               contrastive + residual         (removes structure)
               res_struct        sequence + structure           residual head only
               res_force         sequence + force               residual head only
-              seq_only          sequence only                  (removes structure and force)
+              res_struct_force_graph | cr_struct_force_graph   the residual-only arm and the main test with 256-wide, 8-layer graph networks instead of the pooled encoders
+  baselines   seq_only          sequence only                  (removes structure and force)
               struct_only       structure only                 trained alone on the labels, scored without the sequence (single-input baseline)
-              force_only        force only                     the same for the force network
-  optional    (--variants; compared by compare_arms.py when present)
+              force_only        force only                     the same for the force encoder
+  controls    res_lc            sequence + length and amino-acid composition in place of force   (residual only): a force gain counts only if it beats this
+              res_force_shuf    sequence + force with every protein's force rows in random order  (residual only)
+  probes      probe_lc | probe_force | probe_esm | probe_esm_lc | probe_esm_force   logistic regressions on per-protein summaries (pooled_probe.py), written as extra arms
+  optional    (--extra; compared by compare_arms.py when present)
               res_struct_force_oof | cr_struct_force_oof   the residual-only arm and the main test with the gains learned on cross-fitted teacher scores
                                                            (train.oof_folds=5: each teacher also trained on 4/5 of the training proteins to score the other 1/5)
               res_struct_force_selall   residual-only arm whose epoch is picked on every input (train.select_on=all), so the gains are validated
-              res_struct_force_aa | struct_aa_only | force_aa_only   the graph networks also see the amino-acid type of every residue (residual-only)
-              res_force_shuf | cr_struct_force_shuf   controls: every protein's force rows in random order
+              res_struct_force_aa | struct_aa_only | force_aa_only   the encoders also see the amino-acid type (pooled: the composition; residual-only)
+              cr_struct_force_shuf   the main test with the force rows shuffled
               res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only
 "Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
 embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
@@ -35,11 +40,12 @@ sequence training, no other input and no contrastive term, each trained and earl
 
 Flow
   1. Train every variant for every seed (--seeds, default 0 1 2) on the same proteins and the same split (data.split_seed, independent
-     of the training seed). Models are picked by their sequence-only validation score; the test proteins are never used for selection.
+     of the training seed). With --folds K every protein is a test protein once (K grouped folds). Models are picked by their sequence-only validation score; the test proteins are never used for selection.
   2. Check that all variants and seeds share proteins and split; write the scoring table and the test proteins (any dropped protein is listed).
   3. Score every variant on every subset of its modalities as inference input (analyze_modalities.py): sequence, structure, force,
      sequence+structure, ... Fmax / AUPR, DPFunc-style protein-centric.
-  4. Export the learned residual gains; compare the arms with a paired bootstrap on the same test proteins, main test first (compare_arms.py).
+  4. Export the learned residual gains; fit the probes on each fold's training proteins (pooled_probe.py); compare the arms with a paired bootstrap on
+     the same test proteins, main test first (compare_arms.py).
 
   python force_modality/run_study.py \
       --table force_modality/out/force_all.csv \
@@ -78,7 +84,9 @@ NO_CONTRASTIVE = ['train.joint_epochs=0', 'loss.lambda_align=0']
 STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
 FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
 BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
-AA = ['struct_encoder.residue_type=true', 'force_encoder.residue_type=true']   # residual-only: the graph networks then read the sequence of the structure's chain
+AA = ['struct_encoder.residue_type=true', 'force_encoder.residue_type=true']   # residual-only: the encoders then also see the sequence of the structure's chain
+GRAPH = ['struct_encoder.kind=graph', 'struct_encoder.dim=256', 'force_encoder.kind=graph', 'force_encoder.dim=256']   # the 256-wide, 8-layer graph networks of the earlier studies
+LC = ['force_encoder.stats=[length,composition]']                              # the force input replaced by the chain's length and amino-acid composition (control)
 
 # name -> (structure flag of `mp.py train`, uses the force table, extra --set, contrastive)
 VARIANTS = {
@@ -95,13 +103,16 @@ VARIANTS = {
     'seq_only':            ('off', False, ['train.teachers=[]'], False),
     'struct_only':         ('on', False, [*STRUCT, 'train.solo=struct'], False),                # single-input baselines: the network trained alone, no sequence
     'force_only':          ('on', True, [*FORCE, 'train.solo=force'], False),
+    'res_struct_force_graph': ('on', True, [*BOTH, *GRAPH], False),                 # the graph networks instead of the pooled encoders
+    'cr_struct_force_graph': ('on', True, [*BOTH, *GRAPH], True),
+    'res_lc':              ('on', True, [*FORCE, *LC], False),                       # control: sequence + length and composition where force would be
     'cr_struct_force_shuf': ('on', True, [*BOTH, 'forces.shuffle=residues'], True),      # control: the force rows of every protein are put in random order (the residue
     'res_force_shuf':      ('on', True, [*FORCE, 'forces.shuffle=residues'], False),     # correspondence is destroyed, the protein's force statistics are kept)
     # extensions (--variants): each changes one thing of a residual-only or main-test arm
     'res_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], False),            # the gains are learned on cross-fitted teacher scores of the training proteins
     'cr_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], True),              # the same for the main test
     'res_struct_force_selall': ('on', True, [*BOTH, 'train.select_on=all'], False),       # the epoch is picked on every input, so the gains are validated
-    'res_struct_force_aa': ('on', True, [*BOTH, *AA], False),                             # both graph networks also see the residue's amino-acid type
+    'res_struct_force_aa': ('on', True, [*BOTH, *AA], False),                             # both encoders also see the amino-acid type
     'struct_aa_only':      ('on', False, [*STRUCT, 'train.solo=struct', 'struct_encoder.residue_type=true'], False),
     'force_aa_only':       ('on', True, [*FORCE, 'train.solo=force', 'force_encoder.residue_type=true'], False),
     'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]'], False),
@@ -110,22 +121,24 @@ VARIANTS = {
 }
 
 # Teacher sweep (--sweep): is a single-input network that scores at the frequency baseline too small, too large, or too briefly trained? Each variant
-# is struct_only / force_only with another size and/or length. The choice is made on the validation score only (teacher_sweep.py); with 409
-# training proteins a 6.5M-weight network is the likelier problem than a small one.
-SIZES = {'': [], '_small': (128, 4), '_tiny': (64, 3)}
+# is struct_only / force_only with another size and/or length: the pooled encoder at other widths (_p32 ... _p256) and the graph network at three sizes
+# (_graph: 256 wide, 8 layers, the earlier default; _graph_small; _graph_tiny). The choice is made on the validation score only (teacher_sweep.py).
 LONG = ['train.teacher_epochs=150', 'train.patience=30']
 for _m, _enc in (('struct', 'struct_encoder'), ('force', 'force_encoder')):
-    for _size, _dl in SIZES.items():
+    _sizes = {'': [], '_p32': [f'{_enc}.dim=32'], '_p128': [f'{_enc}.dim=128'], '_p256': [f'{_enc}.dim=256'],
+              '_graph': [f'{_enc}.kind=graph', f'{_enc}.dim=256', f'{_enc}.layers=8'], '_graph_small': [f'{_enc}.kind=graph', f'{_enc}.dim=128', f'{_enc}.layers=4'],
+              '_graph_tiny': [f'{_enc}.kind=graph', f'{_enc}.dim=64', f'{_enc}.layers=3']}
+    for _size, _kv in _sizes.items():
         for _long in ('', '_long'):
             if _size or _long:
-                VARIANTS[f'{_m}_only{_size}{_long}'] = (*VARIANTS[f'{_m}_only'][:2], [*VARIANTS[f'{_m}_only'][2],
-                                                       *([f'{_enc}.dim={_dl[0]}', f'{_enc}.layers={_dl[1]}'] if _size else []), *(LONG if _long else [])], False)
+                VARIANTS[f'{_m}_only{_size}{_long}'] = (*VARIANTS[f'{_m}_only'][:2], [*VARIANTS[f'{_m}_only'][2], *_kv, *(LONG if _long else [])], False)
 SWEEP = [n for n in VARIANTS if n.startswith(('struct_only_', 'force_only_'))]
 
 MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
-ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
-CONTROLS = ['cr_struct_force_shuf', 'res_force_shuf']      # shuffled-force controls: add them (--variants) when a force arm shows a gain; compared when present
+ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force',
+        'res_struct_force_graph', 'cr_struct_force_graph', 'res_lc', 'res_force_shuf', 'seq_only', 'struct_only', 'force_only']
+CONTROLS = ['cr_struct_force_shuf']                        # shuffled-force control of the main test: add it (--extra) when a force arm shows a gain
 EXTENSIONS = ['res_struct_force_oof', 'cr_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
 DEFAULT_VARIANTS = ','.join(ARMS)
 
@@ -183,7 +196,7 @@ def main():
         return
     dest = os.path.join(ROOT, 'force_modality', 'out')                     # copies of the main tables
     os.makedirs(dest, exist_ok=True)
-    for src in ('comparison/comparison.md', 'comparison/comparison.csv', 'comparison/arms_by_seed.csv'):
+    for src in ('comparison/comparison.md', 'comparison/comparison.csv', 'comparison/arms_by_seed.csv', 'comparison/alignment.csv'):
         if os.path.exists(os.path.join(out, src)):
             shutil.copy2(os.path.join(out, src), os.path.join(dest, os.path.basename(src)))
 
@@ -226,6 +239,9 @@ def study_fold(a, names, out, fold_sets, py, dry):
     for seed in a.seeds:
         sd = os.path.join(out, f'seed{seed}')
         run([py, 'force_modality/export_gains.py', '--runs', sd, '--out', os.path.join(sd, 'gains'), '--variants', ','.join(names)], dry)
+
+    # 5. the probes (logistic regressions on per-protein summaries) on this split: the floor the trained models are compared with, and the length + composition control
+    run([py, 'force_modality/pooled_probe.py', '--study', out, '--tsv', tsv, '--cache-dir', a.cache_dir, '--min-count', str(a.min_count)], dry)
 
 
 def write_scoring_tables(out, seeds, names, table_in, table_used, eval_csv):

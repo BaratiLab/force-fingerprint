@@ -1,7 +1,7 @@
 """End-to-end smoke test on the demo data (real proteins and structure files; its targets are only for exercising the code; no network, no mock data): every supported option is exercised by one of
 two scenarios, plus a few cheap checks. Each model trains 1 epoch through the real command line.  Run:  python tests/smoke.py  (about 12 minutes)
 
-  scenario A  "sequence at inference"   the DEFAULT configuration (naive structure graph network, no InterPro guide): frozen structure teacher -> sequence student, one model per target
+  scenario A  "sequence at inference"   the DEFAULT configuration (pooled structure encoder, no InterPro guide): frozen structure teacher -> sequence student, one model per target
                                         (chosen automatically because --mode is omitted), prediction on the sequence alone
   scenario B  "sequence + structure at  the other flags together: one joint model, a tabular feature group, per-residue array features
               inference"                (X, pair, prior, vec), a user `group` column; prediction run both on the sequence alone and
@@ -226,6 +226,7 @@ def checkpoint_equivalence():
     res = []
     for ck in (False, True):
         cfg, targets, batch = real_batch(2)
+        cfg['struct_encoder'].update(kind='graph', dim=256)              # the graph network at the size of the earlier studies (the default encoder has no layers to checkpoint)
         cfg['train']['grad_checkpoint'] = ck
         torch.manual_seed(1)
         model = MultiPeptide(cfg, targets).eval()
@@ -302,6 +303,12 @@ def study_variants():
         head = 'gated' if name in CONTRASTIVE_ONLY else 'residual'
         assert f'model.head={head}' in cmd and f'model.head={"residual" if head == "gated" else "gated"}' not in cmd, f'{name}: head must be {head}'
     assert 'train.teachers=[struct,force]' in cmds[0] and 'loss.lambda_align=0' not in cmds[0], 'main test: both teachers, contrastive on'
+    graph = {n: c for n, c in zip(ARMS, cmds) if 'kind=graph' in c}
+    assert set(graph) == {'res_struct_force_graph', 'cr_struct_force_graph'} and all(
+        all(f'{k}_encoder.kind=graph' in c and f'{k}_encoder.dim=256' in c for k in ('struct', 'force')) for c in graph.values()), 'only the two graph arms use graph networks, at 256 wide'
+    lc = next(c for n, c in zip(ARMS, cmds) if n == 'res_lc')
+    assert 'force_encoder.stats=[length,composition]' in lc and 'loss.lambda_align=0' in lc and 'train.teachers=[force]' in lc, 'the length + composition control is residual-only'
+    assert sum('pooled_probe.py' in l for l in r.stdout.splitlines()) == 1, 'the probes run once per study folder'
     cube = next(c for n, c in zip(ARMS, cmds) if n == 'cube_struct_force')
     assert 'loss.align=cube' in cube and 'loss.influence' not in cube, 'the cube arm changes only the contrastive loss'
     for name, w in (('cr_struct_force_w03', '0.3'), ('cr_struct_force_w01', '0.1')):
@@ -386,11 +393,101 @@ def three_way_contrastive():
     print('  ok  contrastive: the cube loss finds the identity cube, masks homologs and missing inputs; influence weights scale the terms; bad settings stop the run', flush=True)
 
 
+def pooled_encoders():
+    """The pooled encoders: the statistics are those of the counted residues (a protein without any gives zeros), the structure descriptors are invariant to
+    rotation and translation, the length + composition setting ignores the force values, a bad setting stops the run, and the default encoders are two
+    orders of magnitude smaller than the graph networks."""
+    import torch
+    from multipeptide.model import MultiPeptide, PooledArrayEncoder, PooledStructEncoder, masked_stats, residue_descriptors
+    torch.manual_seed(0)
+    x, m = torch.randn(3, 40, 5), torch.ones(3, 40, dtype=torch.bool)
+    m[1, 20:], m[2] = False, False
+    st = masked_stats(x, m)
+    q = torch.quantile(x[1, :20], torch.tensor([0.1, 0.9]), dim=0)
+    assert torch.allclose(st[0, :5], x[0].mean(0), atol=1e-5) and torch.allclose(st[0, 5:10], x[0].std(0, unbiased=False), atol=1e-5)
+    assert torch.allclose(st[1, 10:15], q[0], atol=1e-5) and torch.allclose(st[1, 15:20], q[1], atol=1e-5) and (st[2] == 0).all(), 'statistics of the counted residues; none counted = zeros'
+    accel = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else None
+    if accel:                                                                            # torch.nanquantile is wrong on the Apple GPU backend: the encoders must agree across devices
+        assert torch.allclose(masked_stats(x.to(accel), m.to(accel)).cpu(), st, atol=1e-5), f'pooled statistics differ between cpu and {accel}'
+    xyz, mk = torch.cumsum(torch.randn(2, 50, 3), 1), torch.ones(2, 50, dtype=torch.bool)
+    mk[1, 35:] = False
+    rot, _ = torch.linalg.qr(torch.randn(3, 3))
+    (d1, r1), (d2, r2) = residue_descriptors(xyz, mk), residue_descriptors(xyz @ rot + 5, mk)
+    assert torch.allclose(d1, d2, atol=1e-3) and torch.allclose(r1, r2, atol=1e-3), 'descriptors must not depend on the frame'
+    batch = dict(sxyz=xyz, smask=mk, saa=torch.randint(0, 21, (2, 50)))
+    f = dict(x=torch.randn(2, 50, 5), xmask=torch.ones(2, 50, dtype=torch.bool), vec=None)
+    lc = PooledArrayEncoder(dict(dim=5, vec_dim=0), 16, 0.0, ['length', 'composition']).eval()
+    g = dict(f, x=torch.randn(2, 50, 5))
+    assert torch.allclose(lc(f, batch), lc(g, batch)), 'length + composition must not read the force values'
+    assert PooledStructEncoder(dict(dim=16), 0.0)(batch).shape == (2, 16)
+    try:
+        PooledArrayEncoder(dict(dim=5, vec_dim=0), 16, 0.0, ['mean', 'nope'])
+    except AssertionError as e:
+        assert 'unknown entries' in str(e)
+    else:
+        raise AssertionError('an unknown force_encoder.stats entry must stop the run')
+    cfg, targets, _ = real_batch(2)
+    sizes = {}
+    for kind in ('pooled', 'graph'):
+        cfg['struct_encoder'].update(kind=kind, dim=64 if kind == 'pooled' else 256)
+        sizes[kind] = sum(p.numel() for p in MultiPeptide(cfg, targets).enc['struct'].parameters())
+    assert sizes['graph'] > 100 * sizes['pooled'], sizes
+    cfg['struct_encoder']['kind'] = 'cube'
+    try:
+        MultiPeptide(cfg, targets)
+    except AssertionError as e:
+        assert "kind must be 'graph' or 'pooled'" in str(e)
+    else:
+        raise AssertionError('an unknown struct_encoder.kind must stop the run')
+    print(f"  ok  pooled encoders: statistics, empty protein, frame invariance, length + composition ignores the force values; {sizes['pooled']:,} weights against {sizes['graph']:,} for the graph network", flush=True)
+
+
+def probes_find_planted_signal():
+    """The probes recover a planted signal and not a missing one; the regularisation is picked on the training rows only."""
+    import numpy as np
+    from force_modality.pooled_probe import choose_C, fit_terms
+    rng = np.random.default_rng(0)
+    n = 300
+    X = rng.normal(size=(n, 6))
+    Y = np.stack([(X[:, 0] + 0.3 * rng.normal(size=n) > 0), rng.random(n) < 0.3], 1).astype(float)
+    tr = np.arange(n) < 200
+    groups = np.arange(n)
+    C = choose_C(X, Y, tr, groups)
+    P = fit_terms(X, Y, tr, C)
+    from sklearn.metrics import roc_auc_score
+    assert roc_auc_score(Y[~tr, 0], P[~tr, 0]) > 0.9, 'the planted term is found'
+    assert abs(roc_auc_score(Y[~tr, 1], P[~tr, 1]) - 0.5) < 0.2, 'a term without signal stays near chance'
+    Y2 = Y.copy()
+    Y2[~tr] = 1 - Y2[~tr]
+    assert choose_C(X, Y2, tr, groups) == C, 'the regularisation must not depend on the labels of the held-out rows'
+    print('  ok  probes: a planted signal is found, a missing one is not; the regularisation uses the training rows only', flush=True)
+
+
+def alignment_diagnostic():
+    """The cross-modal retrieval report: a planted match is found, an unrelated pairing is at chance, and the length-only baseline does not use ties in
+    the true match's favour (every protein the same length: the length-only ranking is chance, not perfect)."""
+    import numpy as np
+    from multipeptide.diagnostics import alignment_report
+    rng = np.random.default_rng(0)
+    n = 40
+    base = rng.standard_normal((n, 8))
+    unit = lambda z: z / np.linalg.norm(z, axis=1, keepdims=True)
+    mk = lambda za, zb, ln: dict(z={'seq': unit(za), 'struct': unit(zb)}, avail={'seq': np.ones(n, bool), 'struct': np.ones(n, bool)}, mlen={'seq': ln, 'struct': ln})
+    same_len = np.full(n, 200)
+    planted = alignment_report(mk(base, base + 0.05 * rng.standard_normal((n, 8)), same_len))['seq-struct']
+    shuffled = alignment_report(mk(base, base[rng.permutation(n)], same_len))['seq-struct']
+    assert planted['R1'] > 0.9 and shuffled['R1'] < 0.2, (planted['R1'], shuffled['R1'])
+    assert planted['length_only_R1'] < 0.2 and abs(planted['length_only_R1'] - 1 / n) < 0.1, 'equal lengths cannot identify a protein: ties are broken at random'
+    assert planted['chance_R1_length_matched'] == 1 / n, 'all candidates are length-matched when every length is equal'
+    print(f"  ok  retrieval diagnostic: planted match R1 {planted['R1']:.2f}, unrelated {shuffled['R1']:.2f}, length-only {planted['length_only_R1']:.3f} with equal lengths (chance {1 / n:.3f})", flush=True)
+
+
 def metric_and_study_consistency():
     """Fmax evaluates only annotated proteins (CAFA); one label-matrix builder serves the scorer and the comparison; the comparison covers every study variant."""
     import numpy as np
     from benchmark.score import label_matrix
     from force_modality import compare_arms, run_study
+    from force_modality.pooled_probe import PROBES
     from multipeptide.targets import fmax
     rng = np.random.default_rng(0)
     y = (rng.random((20, 12)) < 0.25).astype(float)
@@ -402,11 +499,14 @@ def metric_and_study_consistency():
     assert abs(fmax(y, y * 0.9 + 0.01)[0] - 1.0) < 1e-9, 'a perfect prediction scores 1 even when some proteins have no label in the vocabulary'
     m = label_matrix(['GO:1;GO:2', '', 'GO:3;GO:0003674'], ['GO:1', 'GO:2', 'GO:3'])
     assert m.tolist() == [[1, 1, 0], [0, 0, 0], [0, 0, 1]], m
-    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS) | set(run_study.CONTROLS) | set(run_study.EXTENSIONS), 'every study variant, control and extension is compared, and nothing else'
+    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS) | set(run_study.CONTROLS) | set(run_study.EXTENSIONS) | set(PROBES), 'every study variant, control, extension and probe is compared, and nothing else'
     known = {*compare_arms.ARMS, *compare_arms.LATE}
     assert compare_arms.PAIRS[:len(compare_arms.PRIMARY)] == compare_arms.PRIMARY and all(a in known and b in known for a, b in compare_arms.PAIRS)
     assert all(x in compare_arms.ARMS for v in compare_arms.LATE.values() for x in v), 'late fusion blends single-input arms'
-    print('  ok  Fmax counts only annotated proteins; one label builder; every variant is compared; primary pairs come first', flush=True)
+    D = compare_arms.DEPLOYED
+    assert all(compare_arms.ARMS[n + D] == (v, 'sequence') for n, (v, inf) in compare_arms.ARMS.items() if inf.startswith('sequence+')), 'every arm given extra inputs at inference is also scored deployed (sequence only)'
+    assert all(n.endswith(D) for pr in compare_arms.PRIMARY for n in pr[:1]) and compare_arms.PRIMARY[0][1] == 'sequence', 'the primary comparisons are about teaching: the deployed sequence path'
+    print('  ok  Fmax counts only annotated proteins; one label builder; every variant is compared deployed and with its inputs; primary pairs (teaching) come first', flush=True)
 
 
 def grouping_and_folds():
@@ -458,8 +558,9 @@ def grouping_and_folds():
     assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
     from force_modality.run_study import SWEEP
     trains = [l for l in r.stdout.splitlines() if ' mp.py train ' in l]
-    assert len(trains) == len(SWEEP) == 10 and all('train.solo=' in c and 'compare_arms' not in c for c in trains)
-    assert any('struct_encoder.dim=64' in c and 'train.teacher_epochs=150' in c for c in trains), 'the sweep varies size and length'
+    assert len(trains) == len(SWEEP) == 26 and all('train.solo=' in c and 'compare_arms' not in c for c in trains)
+    assert any('struct_encoder.kind=graph' in c and 'struct_encoder.dim=64' in c and 'train.teacher_epochs=150' in c for c in trains), 'the sweep varies size, length and the kind of encoder'
+    assert any('force_encoder.dim=32' in c and 'kind=graph' not in c for c in trains), 'the sweep also varies the width of the pooled encoder'
     print('  ok  homolog groups by local alignment; K-fold splits test every protein once and keep groups whole; fold and sweep commands', flush=True)
 
 
@@ -673,6 +774,9 @@ if __name__ == '__main__':
     aligner_matches_reference()
     group_bootstrap()
     residue_type_and_cross_fitting()
+    pooled_encoders()
+    probes_find_planted_signal()
+    alignment_diagnostic()
     metric_and_study_consistency()
     cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
@@ -714,12 +818,20 @@ if __name__ == '__main__':
         assert all(np.isfinite(v['score']) for k, v in ps.items() if not k.startswith('_')), ps
     show('A  train.solo=struct: structure network alone, scored without the sequence', so)
 
+    print('graph encoders (the earlier default), and the settings that stop the run')
+    gr, out = train('A_graph', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'struct_encoder.kind=graph', 'struct_encoder.dim=64', 'struct_encoder.layers=2'], stdin=subprocess.DEVNULL)
+    assert 'teacher weights identical after phase B (frozen)' in out, out[-1200:]
+    show('A  struct_encoder.kind=graph (64 wide, 2 layers)', gr)
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_lc_stats")}', 'force_encoder.stats=[length,composition]', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'force_encoder.stats' in r.stderr and 'carry the amino-acid sequence' in r.stderr, 'length + composition with the contrastive loss must stop the run\n' + r.stderr[-600:]
+    print('  ok  length + composition (a sequence-derived input) with the contrastive loss stops the run', flush=True)
+
     print('residue type, cross-fitted teacher scores, epoch picked on every input')
     rt, out = train('A_residue_type', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.solo=struct', 'struct_encoder.residue_type=true'], stdin=subprocess.DEVNULL)
     assert '[teacher:struct]' in out and '[student]' not in out, out[-1200:]
     show('A  train.solo=struct with struct_encoder.residue_type', rt)
     r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_residue_type")}', 'struct_encoder.residue_type=true', stdin=subprocess.DEVNULL)
-    assert r.returncode != 0 and 'residue_type gives the graph network the amino-acid sequence' in r.stderr, 'residue_type with the contrastive loss must stop the run\n' + r.stderr[-600:]
+    assert r.returncode != 0 and 'carry the amino-acid sequence of the chain' in r.stderr, 'residue_type with the contrastive loss must stop the run\n' + r.stderr[-600:]
     oo, out = train('A_oof', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'train.oof_folds=2',
                                        'train.select_on=all'], stdin=subprocess.DEVNULL)
     folds = [l for l in out.splitlines() if l.startswith('[cross-fit:struct] fold')]
@@ -775,6 +887,14 @@ if __name__ == '__main__':
         gaps = [l for l in out.splitlines() if l.startswith('[cross-fit:') and 'score on the training proteins' in l]
         assert len(gaps) == 2 and 'teacher weights identical after phase B (frozen)' in out, 'both teachers are cross-fitted\n' + out[-1500:]
         show('F  sequence + structure + force, residual only, cross-fitted teachers, residue type', f6)
+        f7, out = train('F_graph', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]', 'structure.as_modality=true',
+                                                'train.joint_epochs=0', 'loss.lambda_align=0', 'struct_encoder.kind=graph', 'struct_encoder.dim=64', 'struct_encoder.layers=2',
+                                                'force_encoder.kind=graph', 'force_encoder.dim=64', 'force_encoder.layers=2'], csv=sub, stdin=subprocess.DEVNULL)
+        assert 'teacher weights identical after phase B (frozen)' in out, out[-1500:]
+        show('F  sequence + structure + force with graph networks (residual only)', f7)
+        f8, out = train('F_lc', fargs, sets=[*fsets, 'train.teachers=[force]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'force_encoder.stats=[length,composition]'], csv=sub, stdin=subprocess.DEVNULL)
+        assert "freeze=['force']" in out, out[-1500:]
+        show('F  sequence + length and composition in place of force (the control)', f8)
         os.remove(link)                                                     # the deployed sequence path must not need the force table
         predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
         r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)
