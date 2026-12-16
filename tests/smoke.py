@@ -390,9 +390,108 @@ def metric_and_study_consistency():
     assert abs(fmax(y, y * 0.9 + 0.01)[0] - 1.0) < 1e-9, 'a perfect prediction scores 1 even when some proteins have no label in the vocabulary'
     m = label_matrix(['GO:1;GO:2', '', 'GO:3;GO:0003674'], ['GO:1', 'GO:2', 'GO:3'])
     assert m.tolist() == [[1, 1, 0], [0, 0, 0], [0, 0, 1]], m
-    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS), 'every study variant is compared, and nothing else'
-    assert compare_arms.PAIRS[:len(compare_arms.PRIMARY)] == compare_arms.PRIMARY and all(a in compare_arms.ARMS and b in compare_arms.ARMS for a, b in compare_arms.PAIRS)
+    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS) | set(run_study.CONTROLS), 'every study variant and control is compared, and nothing else'
+    known = {*compare_arms.ARMS, *compare_arms.LATE}
+    assert compare_arms.PAIRS[:len(compare_arms.PRIMARY)] == compare_arms.PRIMARY and all(a in known and b in known for a, b in compare_arms.PAIRS)
+    assert all(x in compare_arms.ARMS for v in compare_arms.LATE.values() for x in v), 'late fusion blends single-input arms'
     print('  ok  Fmax counts only annotated proteins; one label builder; every variant is compared; primary pairs come first', flush=True)
+
+
+def grouping_and_folds():
+    """Relatives are grouped by local alignment (a mutated copy joins its source, unrelated sequences do not); the K-fold split tests every protein once and
+    never separates a group; the sweep and fold study commands are right."""
+    from collections import Counter, defaultdict
+    from multipeptide import homology
+    from multipeptide.data import assign_groups, assign_split
+    assert (homology.BLOSUM62 == homology.BLOSUM62.T).all(), 'BLOSUM62 must be symmetric'
+    rng = np.random.default_rng(3)
+    rs = lambda n: ''.join(rng.choice(list(homology.ORDER), n))
+    base = rs(250)
+    mutate = lambda q: ''.join(rng.choice(list(homology.ORDER)) if rng.random() < q else c for c in base)
+    own = lambda a: homology.sw_score(homology.encode(a), homology.encode(a))
+    assert own(base) == sum(int(homology.BLOSUM62[homology._IDX[c], homology._IDX[c]]) for c in base), 'self-alignment score = sum of the diagonal'
+    seqs = [base, mutate(0.55), rs(250), rs(300), mutate(0.55)]               # 0, 1 and 4 are relatives
+    recs = [dict(seq=q, struct=None) for q in seqs]
+    assign_groups(recs, 'align', 40.0, OUT)
+    g = [r['group'] for r in recs]
+    assert g[0] == g[1] == g[4] and len({g[2], g[3], g[0]}) == 3, f'align: relatives together, strangers apart: {g}'
+    near = [dict(seq=q, struct=None) for q in (base, mutate(0.05), rs(250))]            # the 4-mer rule only sees close relatives
+    assign_groups(near, 'kmer')
+    assert near[0]['group'] == near[1]['group'] != near[2]['group'], 'kmer: a near-identical copy joins, a stranger does not'
+    pairs = homology.related_pairs(seqs, 40.0, OUT)
+    assert {(i, j) for i, j, _ in pairs} >= {(0, 1), (0, 4)} and not any(2 in (i, j) or 3 in (i, j) for i, j, _ in pairs)
+    assert homology.related_pairs(seqs, 40.0, OUT) == pairs, 'the cache returns the same pairs'
+    n_groups = [int(rng.choice([1, 1, 2, 3, 9])) for _ in range(120)]
+    folds = defaultdict(list)
+    for k in range(5):
+        recs = [dict(group=f'g{i}') for i, c in enumerate(n_groups) for _ in range(c)]
+        assign_split(recs, None, [0.8, 0.1, 0.1], 0, 5, k)
+        by = defaultdict(set)
+        for r in recs:
+            by[r['group']].add(r['split'])
+        assert all(len(v) == 1 for v in by.values()), 'a group straddles two splits'
+        folds[k] = [i for i, r in enumerate(recs) if r['split'] == 'test']
+        c = Counter(r['split'] for r in recs)
+        assert c['valid'] > 0 and c['train'] > c['test'] > 0, c
+    tested = Counter(i for v in folds.values() for i in v)
+    assert len(tested) == len(recs) and set(tested.values()) == {1}, 'over the folds every protein is a test protein exactly once'
+    r = subprocess.run([sys.executable, 'force_modality/run_study.py', '--table', 'unused.csv', '--tsv', 'unused.tsv', '--out', os.path.join(OUT, 'study_dry_folds'),
+                        '--seeds', '0', '--folds', '2', '--variants', 'seq_only,cr_struct_force', '--dry-run'], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    trains = [l for l in r.stdout.splitlines() if ' mp.py train ' in l]
+    assert [('data.folds=2' in c, f'data.fold={k}' in c) for k, c in zip((0, 0, 1, 1), trains)] == [(True, True)] * 4, trains
+    assert any('compare_arms.py' in l and '/fold0' in l and '/fold1' in l for l in r.stdout.splitlines()), 'the comparison pools both folds'
+    r = subprocess.run([sys.executable, 'force_modality/run_study.py', '--table', 'unused.csv', '--tsv', 'unused.tsv', '--out', os.path.join(OUT, 'study_dry_sweep'),
+                        '--seeds', '0', '--sweep', '--dry-run'], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    from force_modality.run_study import SWEEP
+    trains = [l for l in r.stdout.splitlines() if ' mp.py train ' in l]
+    assert len(trains) == len(SWEEP) == 10 and all('train.solo=' in c and 'compare_arms' not in c for c in trains)
+    assert any('struct_encoder.dim=64' in c and 'train.teacher_epochs=150' in c for c in trains), 'the sweep varies size and length'
+    print('  ok  homolog groups by local alignment; K-fold splits test every protein once and keep groups whole; fold and sweep commands', flush=True)
+
+
+def late_fusion_and_controls():
+    """Late-fusion weights recover a planted weight and go to 0 for a useless input; Holm's correction; the shuffle control keeps the values and breaks
+    the order; the validation-threshold F1 equals Fmax at its own threshold."""
+    from force_modality.compare_arms import boot_p, fit_weights, holm, logit
+    from multipeptide.forces import shuffle_rows
+    from multipeptide.targets import f1_at, fmax
+    rng = np.random.default_rng(1)
+    n = 6000
+    z_seq, z_help, z_noise = rng.normal(0, 1, n), rng.normal(0, 1, n), rng.normal(0, 1, n)
+    y = (rng.random(n) < 1 / (1 + np.exp(-(z_seq + 0.8 * z_help)))).astype(float)
+    w = fit_weights(z_seq, [z_help, z_noise], y)
+    assert abs(w[0] - 0.8) < 0.15 and abs(w[1]) < 0.1, f'planted weight 0.8 and a useless input (0): got {w}'
+    assert np.allclose(logit(1 / (1 + np.exp(-np.array([-2.0, 0.5])))), [-2.0, 0.5], atol=1e-6)
+    adj = holm([0.01, 0.04, 0.03])
+    assert np.allclose(adj, [0.03, 0.06, 0.06]) and (adj >= [0.01, 0.04, 0.03]).all(), adj
+    assert boot_p(np.array([0.1, 0.2, 0.3] * 100)) < 0.01 and boot_p(np.array([-0.1, 0.1] * 100)) > 0.9
+    X = np.arange(40, dtype=np.float32).reshape(10, 4)
+    X[3] = np.nan
+    a, b, c = shuffle_rows(X, 'P1', 0), shuffle_rows(X, 'P1', 0), shuffle_rows(X, 'P2', 0)
+    key = lambda M: sorted(map(tuple, np.nan_to_num(M).tolist()))
+    assert np.array_equal(a, b, equal_nan=True) and not np.array_equal(a, c, equal_nan=True) and key(a) == key(X) and not np.array_equal(a, X, equal_nan=True)
+    yy = (rng.random((40, 12)) < 0.25).astype(float)
+    yy[0, 0] = 1
+    pp = np.clip(yy * 0.4 + rng.random((40, 12)) * 0.6, 0, 1)
+    f, t = fmax(yy, pp)
+    assert abs(f1_at(yy, pp, t) - f) < 1e-12 and abs(f1_at(yy, pp, np.full(40, t)) - f) < 1e-12 and f1_at(yy, pp, 0.99) < f
+    if os.path.exists(FORCE_TSV) and os.path.exists(FORCE_TABLE):                      # the setting reaches the arrays built from the real table
+        from multipeptide import forces
+        from multipeptide.structure import load_chains
+        fc = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))['forces']
+        df = pd.read_csv(FORCE_TABLE, dtype=str).fillna('')
+        df = df[(df.structure_file != '') & df.structure_file.map(os.path.exists)].head(3).reset_index(drop=True)
+        structs = [dict(seq=(lambda ch: (ch.get(r.chain_id) or next(iter(ch.values())))[0])(load_chains(r.structure_file))) for r in df.itertuples()]
+        got = {}
+        for mode in (None, 'residues'):
+            cfg = dict(forces=dict(fc, tsv=FORCE_TSV, min_coverage=0, shuffle=mode), data=dict(cache_dir=os.path.join(OUT, f'shuf_{mode}'), split_seed=0))
+            files, _ = forces.prepare(df, dict(id='protein_id'), structs, cfg, lambda *_: None)
+            got[mode] = [np.load(f)['X'] for f in files]
+        for a_, b_ in zip(got[None], got['residues']):
+            assert a_.shape == b_.shape and not np.array_equal(a_, b_, equal_nan=True) and key(a_) == key(b_), 'forces.shuffle=residues keeps the rows and changes their order'
+    print('  ok  late-fusion weights (planted 0.8 recovered, useless input 0); Holm; shuffle control; validation-threshold F1', flush=True)
 
 
 def cache_writes_are_atomic():
@@ -450,6 +549,8 @@ if __name__ == '__main__':
     study_variants()
     force_feature_selection()
     three_way_contrastive()
+    grouping_and_folds()
+    late_fusion_and_controls()
     metric_and_study_consistency()
     cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')

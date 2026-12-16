@@ -150,22 +150,31 @@ class Target:
 
 
 # ----------------------------------------------------------------------------- metrics
-def fmax(y, p, steps=100):
-    """Protein-centric Fmax (CAFA): precision is averaged over proteins with a prediction at the threshold, recall over proteins with at least one
-    true label; a protein without a true label (all its labels are outside the vocabulary) is not evaluated."""
+def f1_at(y, p, thr):
+    """Protein-centric F1 at a fixed threshold `thr` (one number, or one per protein): precision is averaged over proteins with a prediction at
+    the threshold, recall over proteins with at least one true label. A protein without a true label (all its labels are outside the vocabulary)
+    is not evaluated."""
+    t = np.broadcast_to(np.asarray(thr, dtype=float), (len(y),))
     has_true = y.sum(1) > 0
-    y, p = y[has_true], p[has_true]
+    y, p, t = y[has_true], p[has_true], t[has_true]
+    pred = p >= t[:, None]
+    tp = (pred & (y > 0)).sum(1)
+    npred = pred.sum(1)
+    has = npred > 0
+    if not has.any():
+        return 0.0
+    prec, rec = (tp[has] / npred[has]).mean(), (tp / y.sum(1)).mean()
+    return float(2 * prec * rec / (prec + rec)) if prec + rec > 0 else 0.0
+
+
+def fmax(y, p, steps=100):
+    """Protein-centric Fmax (CAFA): the best f1_at over thresholds -> (Fmax, that threshold). The threshold is chosen on the proteins given, so on a
+    test set it is the optimistic CAFA convention; f1_at with a threshold chosen on the validation proteins is the clean counterpart."""
     best, thr = 0.0, 0.5
     for t in np.linspace(0.01, 1.0, steps):
-        pred = p >= t
-        tp = (pred & (y > 0)).sum(1)
-        npred = pred.sum(1)
-        has = npred > 0
-        if not has.any():
-            continue
-        prec, rec = (tp[has] / npred[has]).mean(), (tp / y.sum(1)).mean()
-        if prec + rec > 0 and 2 * prec * rec / (prec + rec) > best:
-            best, thr = 2 * prec * rec / (prec + rec), float(t)
+        f = f1_at(y, p, t)
+        if f > best:
+            best, thr = f, float(t)
     return best, thr
 
 

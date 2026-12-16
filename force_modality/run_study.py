@@ -59,7 +59,6 @@ TARGET = 'go_terms'
 # the local files and AlphaFold DB (any pLDDT, any coverage), and `forces.require=false` keeps proteins whose force array cannot be built
 # (their force input is masked), so every variant sees all proteins of the table.
 COMMON = [
-    'data.min_label_count=10',
     'structure.domains=false',
     'structure.sources=[file,alphafold]', 'structure.min_plddt=0', 'structure.min_coverage=0',
     'forces.require=false', 'forces.min_coverage=0',
@@ -89,14 +88,30 @@ VARIANTS = {
     'seq_only':            ('off', False, ['train.teachers=[]'], False),
     'struct_only':         ('on', False, [*STRUCT, 'train.solo=struct'], False),                # single-input baselines: the network trained alone, no sequence
     'force_only':          ('on', True, [*FORCE, 'train.solo=force'], False),
+    'cr_struct_force_shuf': ('on', True, [*BOTH, 'forces.shuffle=residues'], True),      # control: the force rows of every protein are put in random order (the residue
+    'res_force_shuf':      ('on', True, [*FORCE, 'forces.shuffle=residues'], False),     # correspondence is destroyed, the protein's force statistics are kept)
     'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]'], False),
     'res_force_coupling':  ('on', True, [*FORCE, 'forces.groups=[coupling]'], False),
     'res_force_chi':       ('on', True, [*FORCE, 'forces.groups=[chi]'], False),
 }
 
+# Teacher sweep (--sweep): is a single-input network that scores at the frequency baseline too small, too large, or too briefly trained? Each variant
+# is struct_only / force_only with another size and/or length. The choice is made on the validation score only (teacher_sweep.py); with 409
+# training proteins a 6.5M-weight network is the likelier problem than a small one.
+SIZES = {'': [], '_small': (128, 4), '_tiny': (64, 3)}
+LONG = ['train.teacher_epochs=150', 'train.patience=30']
+for _m, _enc in (('struct', 'struct_encoder'), ('force', 'force_encoder')):
+    for _size, _dl in SIZES.items():
+        for _long in ('', '_long'):
+            if _size or _long:
+                VARIANTS[f'{_m}_only{_size}{_long}'] = (*VARIANTS[f'{_m}_only'][:2], [*VARIANTS[f'{_m}_only'][2],
+                                                       *([f'{_enc}.dim={_dl[0]}', f'{_enc}.layers={_dl[1]}'] if _size else []), *(LONG if _long else [])], False)
+SWEEP = [n for n in VARIANTS if n.startswith(('struct_only_', 'force_only_'))]
+
 MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
 ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
+CONTROLS = ['cr_struct_force_shuf', 'res_force_shuf']      # shuffled-force controls: add them (--variants) when a force arm shows a gain; compared when present
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 
@@ -129,18 +144,39 @@ def main():
     ap.add_argument('--cache-dir', default='cache', help='embeddings, structures and force arrays; shared between studies so nothing is downloaded twice')
     ap.add_argument('--min-count', type=int, default=10)
     ap.add_argument('--variants', default=DEFAULT_VARIANTS, help=f'comma-separated, from {list(VARIANTS)}; default: the main test and its ablations')
+    ap.add_argument('--sweep', action='store_true', help='train only the teacher sweep (single-input networks of other sizes and lengths), then read it with teacher_sweep.py')
     ap.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2], help='training seeds; the split is fixed (data.split_seed) so every seed has the same test proteins')
+    ap.add_argument('--folds', type=int, default=1, help='K > 1: K-fold cross-validation over groups (every protein is a test protein once); one study folder per fold, pooled by compare_arms.py')
     ap.add_argument('--set', nargs='*', default=[])
     ap.add_argument('--skip-train', action='store_true', help='reuse trained variants that already exist')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
-    out, py, tsv, dry = os.path.abspath(a.out), sys.executable, os.path.abspath(a.tsv), a.dry_run
-    names = [v for v in a.variants.split(',') if v]
+    out, py, dry = os.path.abspath(a.out), sys.executable, a.dry_run
+    names = [v for v in (','.join(SWEEP) if a.sweep else a.variants).split(',') if v]
     unknown = [n for n in names if n not in VARIANTS]
     assert not unknown, f'unknown variants {unknown}; choose from {list(VARIANTS)}'
     os.makedirs(out, exist_ok=True)
-    sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={a.cache_dir}', *COMMON, *a.set]
     check_contrastive_on(names, a.set)
+    fold_dirs = [out] if a.folds == 1 else [os.path.join(out, f'fold{k}') for k in range(a.folds)]
+    for k, fd in enumerate(fold_dirs):
+        study_fold(a, names, fd, [] if a.folds == 1 else [f'data.folds={a.folds}', f'data.fold={k}'], py, dry)
+    if not a.sweep and {MAIN, 'seq_only'} <= set(names):
+        run([py, 'force_modality/compare_arms.py', '--runs', *fold_dirs, '--seeds', *map(str, a.seeds), '--out', os.path.join(out, 'comparison'),
+             '--min-count', str(a.min_count)], dry)
+    if dry or a.sweep:
+        return
+    dest = os.path.join(ROOT, 'force_modality', 'out')                     # copies of the main tables
+    os.makedirs(dest, exist_ok=True)
+    for src in ('comparison/comparison.md', 'comparison/comparison.csv', 'comparison/arms_by_seed.csv'):
+        if os.path.exists(os.path.join(out, src)):
+            shutil.copy2(os.path.join(out, src), os.path.join(dest, os.path.basename(src)))
+
+
+def study_fold(a, names, out, fold_sets, py, dry):
+    """Steps 1-3 for one split (the whole study when --folds is 1): train, check the shared split, score every input subset, export gains."""
+    tsv = os.path.abspath(a.tsv)
+    os.makedirs(out, exist_ok=True)
+    sets = [f'data.min_label_count={a.min_count}', f'data.cache_dir={a.cache_dir}', *COMMON, *fold_sets, *a.set]
     table_in = os.path.join(out, 'table_input.csv')
     if not dry:
         pd.read_csv(a.table, dtype=str).fillna('').drop(columns='split', errors='ignore').to_csv(table_in, index=False)
@@ -154,39 +190,31 @@ def main():
                 structure, uses_force, extra, contrastive = VARIANTS[name]
                 run([py, 'mp.py', 'train', *common, '--structure', structure, *(['--force-tsv', tsv] if uses_force else []), '--out', d,
                      '--set', *sets, f'train.seed={seed}', *(GATED if name in CONTRASTIVE_ONLY else RESIDUAL), *extra, *([] if contrastive else NO_CONTRASTIVE)], dry)
+    if a.sweep:
+        return
 
     # 2. one protein set and split for everything that follows: identical across variants and seeds
-    table_used, test_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'test_proteins.csv')
+    table_used, eval_csv = os.path.join(out, 'table_used.csv'), os.path.join(out, 'eval_proteins.csv')
     if not dry:
-        write_scoring_tables(out, a.seeds, names, table_in, table_used, test_csv)
+        write_scoring_tables(out, a.seeds, names, table_in, table_used, eval_csv)
 
-    # 3. score every variant on every subset of its modalities, per seed
+    # 3. score every variant on every subset of its modalities, per seed (validation and test proteins; the test proteins alone are compared)
     for seed in a.seeds:
         sd = os.path.join(out, f'seed{seed}')
         if not dry:
-            shutil.copy2(table_used, sd), shutil.copy2(test_csv, sd)
+            shutil.copy2(table_used, sd), shutil.copy2(eval_csv, sd)
         run([py, 'force_modality/analyze_modalities.py', '--tsv', tsv, '--runs', sd, '--out', os.path.join(sd, 'inference'),
-             '--cache-dir', a.cache_dir, '--min-count', str(a.min_count), '--variants', a.variants], dry)
+             '--cache-dir', a.cache_dir, '--min-count', str(a.min_count), '--variants', ','.join(names)], dry)
 
-    # 4. residual gains (per seed) and the paired comparison of the arms
+    # 4. residual gains (per seed)
     for seed in a.seeds:
         sd = os.path.join(out, f'seed{seed}')
-        run([py, 'force_modality/export_gains.py', '--runs', sd, '--out', os.path.join(sd, 'gains'), '--variants', a.variants], dry)
-    if {MAIN, 'seq_only'} <= set(names):
-        run([py, 'force_modality/compare_arms.py', '--runs', out, '--seeds', *map(str, a.seeds), '--out', os.path.join(out, 'comparison'),
-             '--min-count', str(a.min_count)], dry)
-    if dry:
-        return
-    dest = os.path.join(ROOT, 'force_modality', 'out')                     # copies of the main tables
-    os.makedirs(dest, exist_ok=True)
-    for src in ('comparison/comparison.md', 'comparison/comparison.csv', 'comparison/arms_by_seed.csv'):
-        if os.path.exists(os.path.join(out, src)):
-            shutil.copy2(os.path.join(out, src), os.path.join(dest, os.path.basename(src)))
+        run([py, 'force_modality/export_gains.py', '--runs', sd, '--out', os.path.join(sd, 'gains'), '--variants', ','.join(names)], dry)
 
 
-def write_scoring_tables(out, seeds, names, table_in, table_used, test_csv):
+def write_scoring_tables(out, seeds, names, table_in, table_used, eval_csv):
     """Every variant of every seed must have trained and validated on the same proteins, or their scores are not comparable. The shared
-    split (proteins.csv) becomes the scoring table (the proteins that were used, with their split) and the list of test proteins."""
+    split (proteins.csv) becomes the scoring table (the proteins that were used, with their split) and the list of validation and test proteins to score."""
     runs = {}
     for s in seeds:
         for n in names:
@@ -200,7 +228,7 @@ def write_scoring_tables(out, seeds, names, table_in, table_used, test_csv):
     dropped = table[~table.protein_id.isin(first)].protein_id.tolist()
     table = table[table.protein_id.isin(first)].assign(split=lambda t: t.protein_id.map(first))
     table.to_csv(table_used, index=False)
-    table[table.split == 'test'].to_csv(test_csv, index=False)
+    table[table.split.isin(['valid', 'test'])].to_csv(eval_csv, index=False)
     print(f'[study] {len(table)} proteins used of {len(table) + len(dropped)} in the force table, shared by all {len(names)} variants and {len(seeds)} seeds: '
           f'{table.split.value_counts().to_dict()}; dropped: {dropped or "none"}', flush=True)
 

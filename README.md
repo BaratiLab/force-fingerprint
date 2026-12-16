@@ -55,9 +55,9 @@ so later runs are fast. You need internet access for the first run only if somet
 | id | any unique id (row numbers are used if there is none) |
 | sequence | amino-acid sequence |
 | `structure_file` / `pdb_id` / `uniprot_id` | hints for finding the structure: a local `.pdb`/`.cif`, e.g. `1UBQ` or `1UBQ.A`, and a UniProt accession for AlphaFold DB |
-| `split` | `train` / `valid` / `test`; if absent a group-aware 80/10/10 split is made |
+| `split` | `train` / `valid` / `test`; if absent a group-aware 80/10/10 split is made (`data.folds: K` makes grouped K-fold cross-validation instead) |
 | `interpro` | optional InterPro ids separated by `;` (e.g. `IPR010329;IPR011051`); with `--set structure.domains=true` (off by default) they guide the structure readout (DPFunc-style domain-guided attention). Vocabulary comes from the training split only |
-| `group` | homology cluster (e.g. from MMseqs2) so relatives stay in one split |
+| `group` | homology cluster (e.g. from MMseqs2) so relatives stay in one split; without it relatives are found by local alignment (`data.group_method`, `data.group_bits`) |
 | *every other column* | a **target** to predict (or an input, see section 5) |
 
 **Step 2 - check what it understood** (offline, instant, no downloads):
@@ -204,7 +204,7 @@ One-off preparation: embeddings ~0.1 s per sequence; first structure lookup 0.1-
 
 ## 12. What is tested, and the limits
 
-* `python tests/smoke.py` (about 12 minutes on a laptop with `FORCE_TSV` set to the force table, less without it, as the force sections are then skipped; real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus extra runs for the residual head, the force modality and a pure sequence model:
+* `python tests/smoke.py` (about 30 minutes on a laptop with `FORCE_TSV` set to the force table, less without it, as the force sections are then skipped; real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus extra runs for the residual head, the force modality and a pure sequence model:
   **A, sequence at inference** = the default configuration (naive structure network, no InterPro guide; teacher/student training, one model per target, sequence-only prediction), and
   **B, sequence + structure at inference** = one joint model with a tabular feature group, per-residue array features (all keys, on real values, some proteins without a file) and a user `group` column, predicted on the sequence alone and with `--structure on`.
   It also checks the pLDDT filter on real AlphaFold and experimental files, input features leaving the target list, the loud failure on a mistyped setting, the residual head (starts at the sequence model; no leak from the sequence expert into other paths), teacher checks, and a force-modality run on a synthetic force table (same proteins as its sequence-only control; the deployed sequence path predicts without the table). It passes. Real force results are not part of the tests.

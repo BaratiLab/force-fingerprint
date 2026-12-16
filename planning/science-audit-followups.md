@@ -25,23 +25,30 @@ informative if every arm could have shown an effect.
 | Multiplicity | `compare_arms.py` marks two primary comparisons (fixed in advance) and labels the rest exploratory |
 | Docs | `docs/ARCHITECTURE.md` section 8 lists the limits above |
 
-## Proposed next (needs a decision; none is implemented)
-| # | Change | Why | Cost |
+## Plan (answer to "do the teachers need scaling up?")
+No. 409 training proteins against 6.5M-weight networks is already far past what the labels support, so scaling up would only add overfitting.
+The open question is the opposite direction (smaller, regularised) and longer training, and the runs so far cannot say which. Step A decides it.
+
+| Step | Change | Files | Status |
 |---|---|---|---|
-| 1 | Teacher positive control: `struct_only` and `force_only` with `train.teacher_epochs=300`, `train.patience=50`; read the validation curves | separates "no signal" from "undertrained"; if a teacher cannot beat 0.42 even when trained long, the encoder (or its inputs) is the problem | one GPU run per teacher |
-| 2 | Out-of-fold teacher scores for phase B (k-fold over groups inside the training proteins) | fits g on held-out teacher scores, as at test time | k teacher trainings per run |
-| 3 | Shuffled-force control: permute force rows across residues of a protein, or across proteins | any gain or loss of the force arms that survives shuffling is regularisation or noise, not force | small code change, one GPU run |
-| 4 | Stricter groups: align-based identity (MMseqs2 `group` column, or a local-alignment rule) at 30 to 40% | removes the three close pairs; the sequence baseline stops borrowing from homologs | changes the split, so earlier runs are not comparable |
-| 5 | 5-fold grouped cross-validation over all 512 proteins | every protein is tested once; intervals about 2 to 3 times narrower | 5x the compute |
-| 6 | Residue-type input for the graph networks (an optional arm, not a replacement) | tests whether structure and force help once they can see what residue sits where | one more arm |
+| A | Teacher sweep: size (256x8, 128x4, 64x3) x length (30 epochs, 150 epochs) for struct_only and force_only (`run_study.py --sweep`); `teacher_sweep.py` prints validation Fmax, best epoch, whether training was still improving and the training loss, and picks each teacher by validation only | `run_study.py`, `teacher_sweep.py` | implemented; the summary ran on a smoke-scale run; the sweep itself has not run (GPU) |
+| B | Late fusion of the single-input runs: z = z_seq + w_struct z_struct + w_force z_force, weights fitted on the validation proteins only. Uninformative teachers give w near 0 and the score of seq_only. Needs validation predictions | `analyze_modalities.py`, `compare_arms.py` | implemented; unit test (planted weight recovered, useless input 0); ran in the smoke-scale study |
+| C | Fmax at the threshold chosen on the validation proteins (`fmax_valthr`) next to the CAFA test-optimal one | `targets.py`, `compare_arms.py` | implemented; unit test; ran in the smoke-scale study |
+| D | Alignment-based homolog groups (Smith-Waterman, BLOSUM62, affine gaps, 40 bits) as the default (`data.group_method`) | `multipeptide/homology.py`, `data.py`, `config.yaml` | implemented; planted homologs grouped, strangers not; on the 512 force proteins: 405 groups (largest 9), the three known close pairs now grouped; **the GO vocabulary shrinks from 92 to 78 terms** (earlier numbers are not comparable; `data.group_method=kmer` reproduces them) |
+| E | Grouped K-fold cross-validation (`data.folds`, `data.fold`; `run_study.py --folds`, `FOLDS` in `run_study.sh`); `compare_arms.py --runs` pools the folds | `data.py`, `run_study.py`, `run_study.sh`, `compare_arms.py` | implemented; unit test (every protein tested once, groups whole); a 2-fold smoke-scale study ran end to end |
+| F | Training-time shuffled-force control (`forces.shuffle=residues`) and arms `res_force_shuf`, `cr_struct_force_shuf` | `forces.py`, `run_study.py`, `compare_arms.py` | implemented; unit and real-table tests; `res_force_shuf` ran in the smoke-scale study |
+| G | Holm-adjusted bootstrap p-values (primary and exploratory tables separately) | `compare_arms.py` | implemented; unit test |
+| not done | Residue-type input for the graph networks: it makes the sequence-structure contrastive task trivial (all inputs see the residue), so it only fits a residual-only arm | | decision for the PI |
+| not done | Out-of-fold teacher scores in phase B: step B gives validated weights without k teacher trainings | | |
 
 ## Out of scope
 The earlier DPFunc comparison and the slides' earlier numbers; no result of the proposed steps exists yet.
 
 ## Verification
 - Cheap, on the Mac: `FORCE_TSV=... .venv/bin/python tests/smoke.py`; pyflakes; the comparison re-run on the saved smoke-scale study.
-- Heavy, on the GPU machine: steps 1 to 5 above.
+- Heavy, on the GPU machine: the teacher sweep (A), then `FOLDS=5 SEEDS="0 1 2" bash force_modality/run_study.sh` with the sizes the sweep picks; add `--variants` with the two shuffled-force controls if a force arm shows a gain.
 
 ## Open questions
-- Step 1 first? It decides whether steps 2, 3 and 6 are worth their cost.
-- Is the earlier 46-channel run meant to be repeated with the 23 pruned channels before any of these?
+- Keep `data.group_method: align` as the default? It removes the leakage found in the audit but changes the vocabulary (92 to 78 functions), so no earlier number can be compared with a rerun.
+- Run the teacher sweep (A) first, then fix the teacher size for every arm, or keep 256 x 8 for continuity with the earlier runs?
+- 3 or 5 seeds, and 5 folds (five times the training)?

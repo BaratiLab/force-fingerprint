@@ -15,6 +15,10 @@ data:
   max_len: 1000            # residues (ESM-2 limit 1022)
   fractions: [0.8, 0.1, 0.1]   # used when the CSV has no `split` column
   split_seed: 0                # seed of that split; independent of train.seed, so repeated training seeds all see the same train/valid/test proteins
+  folds: 1                     # 1 = one split with `fractions`; K > 1 = K-fold cross-validation over groups: fold `fold` is the test split, the validation split (fractions[1] of the proteins) comes from the other folds
+  fold: 0                      # which fold is the test split (0 .. folds-1)
+  group_method: align          # who counts as a relative (a group never straddles splits): align = Smith-Waterman bit score >= group_bits (about 30% identity over 100 residues) | kmer = 4-mer containment (~55% identity; fast, misses distant relatives). A `group` column of the table overrides both
+  group_bits: 40.0
 
 structure:
   use: true                      # false = pure sequence model: no structure is looked up or used (--structure off)
@@ -57,6 +61,7 @@ forces:                      # per-residue force fingerprints (normalize_feature
             chi1_stiffness, chi1_kurtosis, chi1_circstd, chi2_stiffness, chi2_kurtosis, chi2_circstd,
             facf_lobe, facf_int_par, facf_lobe_t_par, facf_t0_perp, facf_lobe_t_perp, slow_participation, slow_mean_force]
   groups: null               # null = all of the features above; or keep only these groups: stiffness, coupling, facf, chi, kurtosis, slow, motion   (virial_* are never channels)
+  shuffle: null              # control: residues = every protein's force rows in random order (destroys the residue correspondence, keeps the protein's force statistics)
   min_coverage: 0.6          # fraction of the structure residues that must get force values (the simulated systems are often truncated at the tails)
   modality: true             # false = use the force data only to choose the proteins (control run on exactly the same proteins, no force input)
   require: true              # train/evaluate only on proteins that have force data (the rest are dropped from the run)

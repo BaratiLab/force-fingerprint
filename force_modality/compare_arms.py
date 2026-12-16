@@ -1,15 +1,29 @@
 """Does force add anything beyond sequence and structure? Paired comparison of the arms on the same test proteins.
 
 Main test: sequence+structure+force with contrastive alignment and the residual head together (`cr_struct_force`). The other arms are its ablations:
-remove the contrastive term (`res_struct_force`), remove the residual head (`con_struct_force`: contrastive alignment with the gated head), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the
-residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models (`struct_only`, `force_only`): single-input baselines next to `seq_only`, each trained alone on the labels and scored without the sequence. Each arm is given every modality it was trained with at inference (the inputs come from
-analyze_modalities.py). Arms whose runs are missing are left out. Three more arms change the contrastive term of the main test: the three-way loss (`cube_struct_force`) and
-weaker teaching by structure and force (`cr_struct_force_w03`, `cr_struct_force_w01`: influence 0.3 and 0.1; 0 is `res_struct_force`, 1 is the main test).
+remove the contrastive term (`res_struct_force`), remove the residual head (`con_struct_force`: contrastive alignment with the gated head), remove force
+(`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the residual-only two-input arms (`res_struct`, `res_force`), and the
+structure-only and force-only models (`struct_only`, `force_only`): single-input baselines next to `seq_only`, each trained alone on the labels and scored
+without the sequence. Each arm is given every modality it was trained with at inference (the inputs come from analyze_modalities.py). Arms whose runs are
+missing are left out. Three more arms change the contrastive term of the main test: the three-way loss (`cube_struct_force`) and weaker teaching by structure
+and force (`cr_struct_force_w03`, `cr_struct_force_w01`: influence 0.3 and 0.1; 0 is `res_struct_force`, 1 is the main test). Two controls train with the
+force rows of every protein shuffled (`res_force_shuf`, `cr_struct_force_shuf`): a gain of a force arm that the shuffled twin also shows is not force.
 
-For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the
-split was made), both arms are scored on the same resample, and the difference of the metric is recorded: a paired bootstrap. The
-interval of a seed is the 2.5-97.5 percentile of its differences. The seed average uses the same resamples for every seed, so its interval
-is the percentile interval of the seed-averaged difference. A gain (or a loss) is stated only when that interval excludes zero.
+Late fusion is the baseline with no joint training at all: the three single-input runs are blended as z = z_sequence + w_structure z_structure +
+w_force z_force (z = logit of the predicted probability), the weights fitted on the validation proteins only (two numbers). If the structure and force
+networks carry nothing beyond the sequence the weights go to about 0 and the blend scores like `seq_only`; any joint-training arm has to beat it to
+justify its training.
+
+For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the split was made),
+both arms are scored on the same resample, and the difference of the metric is recorded: a paired bootstrap. The interval of a seed is the 2.5-97.5
+percentile of its differences. The seed average uses the same resamples for every seed, so its interval is the percentile interval of the seed-averaged
+difference. A gain (or a loss) is stated only when that interval excludes zero. The metrics: Fmax (CAFA: the threshold is chosen on the test proteins),
+Fmax at the threshold chosen on the validation proteins (`fmax_valthr`, the clean counterpart), and the micro AUPR. `p_holm` is the two-sided bootstrap p
+value of the seed-averaged difference after Holm's correction within its table (primary or exploratory).
+
+--runs takes one study folder, or the folders of a K-fold cross-validation (run_study.py --folds): the test proteins of the folds are pooled, so every
+protein is a test protein once and the intervals are narrower. The GO terms are those every fold keeps.
+
 The key comparison is the full model against the same model without force (`cr_struct_force` against `cr_struct`).
 
   python force_modality/compare_arms.py --runs runs/study --seeds 0 1 2 --out runs/study/comparison
@@ -22,11 +36,12 @@ import sys
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, ROOT)
 from benchmark.score import label_matrix, read_predictions, vocabulary  # noqa: E402
-from multipeptide.targets import metrics  # noqa: E402
+from multipeptide.targets import f1_at, fmax, metrics  # noqa: E402
 
 ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+structure+force'),
         'seq+struct+force, residual': ('res_struct_force', 'sequence+structure+force'),
@@ -42,10 +57,18 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         # the single-input baselines next to the sequence model: runs of their own (train.solo), trained alone on the labels and scored without
         # the sequence
         'structure only': ('struct_only', 'structure'),
-        'force only': ('force_only', 'force')}
+        'force only': ('force_only', 'force'),
+        # controls: trained with every protein's force rows in random order
+        'seq+struct+force, contrastive+residual, force shuffled': ('cr_struct_force_shuf', 'sequence+structure+force'),
+        'seq+force, residual, force shuffled': ('res_force_shuf', 'sequence+force')}
 MAIN = 'seq+struct+force, contrastive+residual'
+# Late fusion of the single-input runs (no joint training): arm -> the single-input arms it blends, sequence first.
+LATE = {'late fusion seq+struct': ('sequence', 'structure only'),
+        'late fusion seq+force': ('sequence', 'force only'),
+        'late fusion seq+struct+force': ('sequence', 'structure only', 'force only')}
+LATE_ALL = 'late fusion seq+struct+force'
 # The two primary comparisons are fixed in advance: the full model against the same model without force, and against sequence only. Every other
-# pair is exploratory (ablations and baselines): about twenty intervals are drawn at 95%, so one of them may exclude zero by chance alone.
+# pair is exploratory (ablations, baselines, controls): many intervals are drawn at 95%, so one of them may exclude zero by chance alone (see p_holm).
 PRIMARY = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence')]
 PAIRS = [*PRIMARY,
          (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
@@ -57,8 +80,11 @@ PAIRS = [*PRIMARY,
          ('seq+struct+force, cube+residual', MAIN), ('seq+struct+force, cube+residual', 'sequence'),
          ('seq+struct+force, contrastive 0.3+residual', MAIN), ('seq+struct+force, contrastive 0.3+residual', 'sequence'),
          ('seq+struct+force, contrastive 0.1+residual', MAIN), ('seq+struct+force, contrastive 0.1+residual', 'sequence'),
-         (MAIN, 'structure only'), (MAIN, 'force only'), ('sequence', 'structure only'), ('sequence', 'force only')]
-METRICS = ('fmax', 'aupr_micro')
+         (MAIN, 'structure only'), (MAIN, 'force only'), ('sequence', 'structure only'), ('sequence', 'force only'),
+         (LATE_ALL, 'sequence'), ('late fusion seq+struct', 'sequence'), ('late fusion seq+force', 'sequence'), (MAIN, LATE_ALL),
+         ('seq+struct+force, residual', LATE_ALL),
+         ('seq+force, residual', 'seq+force, residual, force shuffled'), (MAIN, 'seq+struct+force, contrastive+residual, force shuffled')]
+METRICS = ('fmax', 'fmax_valthr', 'aupr_micro')
 
 
 def npz(seed_dir, variant, infer):
@@ -69,9 +95,43 @@ def verdict(lo, hi):
     return 'gain' if lo > 0 else 'loss' if hi < 0 else 'no clear difference'
 
 
+def logit(p, eps=1e-4):
+    p = np.clip(p, eps, 1 - eps)
+    return np.log(p / (1 - p))
+
+
+def fit_weights(z_base, z_extra, y, l2=1e-2):
+    """Late-fusion weights: w minimising the mean binary cross-entropy of sigmoid(z_base + sum_k w_k z_k) over all (protein, term) cells, plus
+    l2/2 |w|^2. Zero extra information gives w near 0."""
+    Z = np.stack([z.ravel() for z in z_extra], 1)
+    b, t = z_base.ravel(), y.ravel().astype(float)
+
+    def f(w):
+        z = b + Z @ w
+        p = 1 / (1 + np.exp(-z))
+        return np.mean(np.logaddexp(0, z) - t * z) + 0.5 * l2 * w @ w, Z.T @ (p - t) / len(t) + l2 * w
+    return minimize(f, np.zeros(Z.shape[1]), jac=True, method='L-BFGS-B').x
+
+
+def holm(p):
+    """Holm's step-down adjusted p values."""
+    p = np.asarray(p, dtype=float)
+    adj, run = np.empty(len(p)), 0.0
+    for rank, i in enumerate(np.argsort(p)):
+        run = max(run, (len(p) - rank) * p[i])
+        adj[i] = min(1.0, run)
+    return adj
+
+
+def boot_p(diffs):
+    """Two-sided bootstrap p value that the mean difference is zero (smoothed so it is never exactly 0)."""
+    n = len(diffs)
+    return float(min(1.0, 2 * min((np.sum(diffs <= 0) + 1) / (n + 1), (np.sum(diffs >= 0) + 1) / (n + 1))))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--runs', required=True, help='study folder with seed<N>/ subfolders (run_study.py --seeds)')
+    ap.add_argument('--runs', nargs='+', required=True, help='study folder with seed<N>/ subfolders (run_study.py), or the folders of the folds of a cross-validation')
     ap.add_argument('--seeds', type=int, nargs='+', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--min-count', type=int, default=10)
@@ -79,25 +139,54 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
-    arms_in = {k: v for k, v in ARMS.items() if all(os.path.exists(npz(os.path.join(a.runs, f'seed{s}'), v[0], v[1])) for s in a.seeds)}
+    arms_in = {k: v for k, v in ARMS.items() if all(os.path.exists(npz(os.path.join(d, f'seed{s}'), *v)) for d in a.runs for s in a.seeds)}
     assert 'sequence' in arms_in and MAIN in arms_in, f'the main test and the sequence baseline need trained, scored runs in {a.runs}'
-    print('arms:', list(arms_in), '| left out (no scored runs):', [k for k in ARMS if k not in arms_in] or 'none')
-    pairs = [(x, y) for x, y in PAIRS if x in arms_in and y in arms_in]
-    table = pd.read_csv(os.path.join(a.runs, 'table_used.csv'), dtype=str).fillna('')
-    group = pd.read_csv(os.path.join(a.runs, f'seed{a.seeds[0]}', arms_in['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict()
-    terms = vocabulary(table, a.min_count)
-    test = table[table.split == 'test'].set_index('protein_id')
-    y = label_matrix(test.go_terms, terms)
-    keep = y.sum(1) > 0
-    ids, y = np.array(test.index)[keep], y[keep]
-    print(f'{len(terms)} terms; {len(test)} test proteins, {len(ids)} with a label in the vocabulary (the same for every arm and seed)')
+    late_in = {k: v for k, v in LATE.items() if all(x in arms_in for x in v)}
+    print('arms:', list(arms_in), '| late fusion:', list(late_in), '| left out (no scored runs):', [k for k in ARMS if k not in arms_in] or 'none')
+    names = [*arms_in, *late_in]
+    pairs = [(x, y) for x, y in PAIRS if x in names and y in names]
 
-    probs = {}                                                       # (seed, arm) -> [n, terms]
+    tables = [pd.read_csv(os.path.join(d, 'table_used.csv'), dtype=str).fillna('') for d in a.runs]
+    group = {}
+    for d in a.runs:
+        group.update(pd.read_csv(os.path.join(d, f'seed{a.seeds[0]}', arms_in['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict())
+    per_fold = [vocabulary(t, a.min_count) for t in tables]
+    terms = [x for x in per_fold[0] if all(x in v for v in per_fold[1:])]          # the terms every fold keeps (all of them with one folder)
+
+    ids, y, thr, probs = [], [], {}, {}                                              # pooled over folds: test proteins in a fixed order
+    pool = {}
+    for fold, (d, table) in enumerate(zip(a.runs, tables)):
+        parts = {}
+        for split in ('valid', 'test'):
+            part = table[table.split == split].set_index('protein_id')
+            yy = label_matrix(part.go_terms, terms)
+            keep = yy.sum(1) > 0
+            parts[split] = (np.array(part.index)[keep], yy[keep])
+        ids += list(parts['test'][0]); y.append(parts['test'][1])
+        for s in a.seeds:
+            preds = {arm: read_predictions(npz(os.path.join(d, f'seed{s}'), *v), terms) for arm, v in arms_in.items()}
+            for split in ('valid', 'test'):
+                pid = parts[split][0]
+                assert all(i in p for p in preds.values() for i in pid), f'fold {fold} seed {s}: missing {split} proteins'
+                pool[fold, s, split] = {arm: np.stack([p[i] for i in pid]) for arm, p in preds.items()}
+                assert all(np.isfinite(v).all() for v in pool[fold, s, split].values()), f'fold {fold} seed {s}: a model predicted NaN or infinite probabilities (diverged run)'
+            if late_in:                                                              # late fusion: weights from the validation proteins only
+                yv = parts['valid'][1]
+                for arm, srcs in late_in.items():
+                    z = {sp: [logit(pool[fold, s, sp][x]) for x in srcs] for sp in ('valid', 'test')}
+                    w = fit_weights(z['valid'][0], z['valid'][1:], yv)
+                    print(f'[late] fold {fold} seed {s} {arm}: weights {dict(zip(srcs[1:], w.round(3)))}', flush=True)
+                    for sp in ('valid', 'test'):
+                        pool[fold, s, sp][arm] = 1 / (1 + np.exp(-(z[sp][0] + sum(wi * zi for wi, zi in zip(w, z[sp][1:])))))
+            for arm in names:
+                t = fmax(parts['valid'][1], pool[fold, s, 'valid'][arm])[1]
+                thr[s, arm] = np.append(thr.get((s, arm), []), np.full(len(parts['test'][0]), t))
+    y = np.concatenate(y)
     for s in a.seeds:
-        for arm, (variant, infer) in arms_in.items():
-            pred = read_predictions(npz(os.path.join(a.runs, f'seed{s}'), variant, infer), terms)
-            assert all(i in pred for i in ids), f'seed {s} {arm}: missing test proteins'
-            probs[s, arm] = np.stack([pred[i] for i in ids])
+        for arm in names:
+            probs[s, arm] = np.concatenate([pool[f, s, 'test'][arm] for f in range(len(a.runs))])
+    ids = np.array(ids)
+    print(f'{len(terms)} terms; {len(ids)} test proteins with a label in the vocabulary over {len(a.runs)} fold(s) (the same for every arm and seed)')
 
     # resamples: groups drawn with replacement, shared by every arm and seed
     rng = np.random.default_rng(0)
@@ -106,42 +195,43 @@ def main():
     ug = list(members)
     draws = [np.concatenate([members[ug[k]] for k in rng.integers(0, len(ug), len(ug))]) for _ in range(a.n_boot)]
 
-    def stat(arm, s, ix, m):
-        return metrics('multilabel', y[ix], probs[s, arm][ix])[m]
+    def stats(arm, s, ix):
+        m = metrics('multilabel', y[ix], probs[s, arm][ix])
+        return dict(fmax=m['fmax'], aupr_micro=m['aupr_micro'], fmax_valthr=f1_at(y[ix], probs[s, arm][ix], thr[s, arm][ix]))
 
-    arm_rows = []
-    for s in a.seeds:
-        for arm in arms_in:
-            full = metrics('multilabel', y, probs[s, arm])
-            arm_rows.append(dict(seed=s, arm=arm, n_proteins=len(ids), **{m: full[m] for m in METRICS}))
-    arms = pd.DataFrame(arm_rows)
+    everyone = np.arange(len(ids))
+    arms = pd.DataFrame([dict(seed=s, arm=arm, n_proteins=len(ids), **stats(arm, s, everyone)) for s in a.seeds for arm in names])
     arms.to_csv(os.path.join(a.out, 'arms_by_seed.csv'), index=False)
 
+    boot = {(s, arm): pd.DataFrame([stats(arm, s, ix) for ix in draws]) for s in a.seeds for arm in names}
     rows = []
     for m in METRICS:
-        boot = {(s, arm): np.array([stat(arm, s, ix, m) for ix in draws]) for s in a.seeds for arm in arms_in}
         for arm, ref in pairs:
-            per = np.stack([boot[s, arm] - boot[s, ref] for s in a.seeds])          # [seed, boot]
+            per = np.stack([boot[s, arm][m].to_numpy() - boot[s, ref][m].to_numpy() for s in a.seeds])      # [seed, boot]
             point = [arms[(arms.seed == s) & (arms.arm == arm)][m].item() - arms[(arms.seed == s) & (arms.arm == ref)][m].item() for s in a.seeds]
             for s, d, b in zip(a.seeds, point, per):
                 lo, hi = np.quantile(b, [.025, .975])
-                rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=str(s), diff=d, ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
+                rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=str(s), diff=d, ci_low=lo, ci_high=hi, verdict=verdict(lo, hi), p_holm=np.nan))
             avg = per.mean(0)
             lo, hi = np.quantile(avg, [.025, .975])
             rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=f'mean of {len(a.seeds)}', diff=float(np.mean(point)),
-                             ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
+                             ci_low=lo, ci_high=hi, verdict=verdict(lo, hi), p_holm=boot_p(avg)))
     res = pd.DataFrame(rows)
+    for m in METRICS:                                                                  # Holm within each table: primary and exploratory separately
+        for prim in (True, False):
+            sel = (res.metric == m) & res.seed.str.startswith('mean') & (res.primary == prim)
+            res.loc[sel, 'p_holm'] = holm(res.loc[sel, 'p_holm'])
     res.to_csv(os.path.join(a.out, 'comparison.csv'), index=False)
 
     mean = arms.groupby('arm', sort=False)[list(METRICS)].agg(['mean', 'std']).round(3)
     summ = res[res.seed.str.startswith('mean')].drop(columns='seed').round(3)
     primary, other = summ[summ.primary].drop(columns='primary'), summ[~summ.primary].drop(columns='primary')
     with open(os.path.join(a.out, 'comparison.md'), 'w') as f:
-        f.write(f'{len(ids)} test proteins, {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')
-        f.write('Every arm (mean and standard deviation over seeds):\n\n' + mean.to_string() + '\n\n')
-        f.write('Primary comparisons (fixed in advance), arm minus reference, seed average with 95% paired-bootstrap interval:\n\n' + primary.to_string(index=False) + '\n\n')
-        f.write('Exploratory comparisons (ablations and baselines; no correction for the number of intervals, so read a lone gain with care):\n\n' + other.to_string(index=False) + '\n\n')
-        f.write('Per seed:\n\n' + res[~res.seed.str.startswith('mean')].round(3).to_string(index=False) + '\n')
+        f.write(f'{len(ids)} test proteins ({len(a.runs)} fold(s)), {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')
+        f.write('Every arm (mean and standard deviation over seeds); fmax_valthr uses the threshold chosen on the validation proteins:\n\n' + mean.to_string() + '\n\n')
+        f.write('Primary comparisons (fixed in advance), arm minus reference, seed average with 95% paired-bootstrap interval; p_holm: Holm-adjusted bootstrap p value:\n\n' + primary.to_string(index=False) + '\n\n')
+        f.write('Exploratory comparisons (ablations, baselines, late fusion, controls; Holm-adjusted over this table, so read a lone gain with care):\n\n' + other.to_string(index=False) + '\n\n')
+        f.write('Per seed:\n\n' + res[~res.seed.str.startswith('mean')].drop(columns='p_holm').round(3).to_string(index=False) + '\n')
     print(open(os.path.join(a.out, 'comparison.md')).read())
 
 

@@ -85,6 +85,12 @@ def build_array(entry, st_seq):
     return X, float(ok.mean())
 
 
+def shuffle_rows(X, pid, seed):
+    """Control: the protein's force rows in random order (fixed per protein and seed). The values of each channel and the missing rows are kept
+    but no longer belong to their residues, so anything a model gains from the force input beyond the protein's overall force statistics is gone."""
+    return X[np.random.default_rng([seed, int(hashlib.md5(str(pid).encode()).hexdigest()[:8], 16)]).permutation(len(X))]
+
+
 def has_data(fc, ids):
     """Boolean array over `ids`: which proteins appear in the force table."""
     known = load(fc)[0]
@@ -108,7 +114,7 @@ def prepare(df, cols, structs, cfg, log=print):
     os.makedirs(outdir, exist_ok=True)
     # Channel/table tag (shared). Per-protein file names also include a hash of the structure
     # sequence so a change of structure source/length cannot reuse a stale array of the wrong L.
-    tag = hashlib.md5(('|'.join(names) + str(fc.get('suffix')) + str(fc.get('groups')) + os.path.abspath(fc['tsv'])).encode()).hexdigest()[:8]
+    tag = hashlib.md5(('|'.join(names) + str(fc.get('suffix')) + str(fc.get('groups')) + str(fc.get('shuffle')) + os.path.abspath(fc['tsv'])).encode()).hexdigest()[:8]
     files, why, rows = [], {}, []
     for i, r in df.iterrows():
         pid, h, path = r[cols['id']], structs[i], ''
@@ -119,6 +125,8 @@ def prepare(df, cols, structs, cfg, log=print):
             n_md, status = len(data[pid][0]), 'no structure'
         else:
             X, cov = build_array(data[pid], h['seq'])
+            if fc.get('shuffle') == 'residues':
+                X = shuffle_rows(X, pid, cfg['data'].get('split_seed', 0))
             n_md, n_st, n_ok = len(data[pid][0]), len(h['seq']), int(round(cov * len(h['seq'])))
             if cov <= 0 or cov < fc.get('min_coverage', 0.6):         # never an array without a single matched residue
                 status = 'low coverage'

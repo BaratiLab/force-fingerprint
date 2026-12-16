@@ -4,7 +4,8 @@ For each run under --runs and every non-empty subset of the modalities that run 
 inputs, e.g. for a sequence + structure + force model:
   sequence | structure | force | sequence+structure | sequence+force | structure+force | sequence+structure+force
 A modality that is not given is not run and has weight 0 in the prediction. A structure-only or force-only row is the frozen teacher
-scored alone (the model it was trained as); the sequence row is the deployed model. All rows are scored on the same test proteins with
+scored alone (the model it was trained as); the sequence row is the deployed model. Each path is run on the validation and the test proteins (the
+validation predictions fit the late-fusion weights and the Fmax threshold); all rows are scored on the same test proteins with
 benchmark/score.py (the DPFunc-style protein-centric Fmax and AUPR).
 
   python force_modality/analyze_modalities.py \
@@ -45,7 +46,7 @@ def dump_probs(acc, targets, path):
                         probs=np.asarray(acc['pred'][t.name]))
 
 
-def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
+def predict_paths(run_dir, eval_csv, out_dir, tsv, cache_dir, dry=False):
     """Load one trained run; write one npz per available path. -> {label: npz path}"""
     name = os.path.basename(run_dir.rstrip('/'))
     if dry:
@@ -54,7 +55,7 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
     members = load_run(run_dir, dev)
     model, targets, ck = members[0]
     cfg = apply_overrides(dict(ck['cfg']), [f'data.cache_dir={cache_dir}', 'structure.min_plddt=0'])
-    cfg['data']['csv'] = test_csv
+    cfg['data']['csv'] = eval_csv
     if tsv and any(st.get('name') == 'force' for st in (ck.get('features') or [])):
         cfg.setdefault('forces', {})['tsv'] = tsv
         cfg['forces']['require'] = False
@@ -62,8 +63,6 @@ def predict_paths(run_dir, test_csv, out_dir, tsv, cache_dir, dry=False):
     need_struct = model.use_struct or any(model.needs_structure(m) for m in model.mods)
     recs, _, _ = build_records(cfg, print, with_targets=False, feature_state=ck['features'],
                                lookup_structures=need_struct)
-    for r in recs:
-        r['split'] = 'test'
     plm = get_plm(cfg, recs, print)
     ld = DataLoader(ProteinSet(recs, None, plm, False, 0, ck['domains'], ck['features']),
                     batch_size=cfg['train']['batch_size'],
@@ -96,8 +95,8 @@ def main():
 
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    test_csv, table_used = (os.path.abspath(os.path.join(a.runs, f)) for f in ('test_proteins.csv', 'table_used.csv'))     # written by run_study.py
-    assert os.path.exists(test_csv) and os.path.exists(table_used), f'{a.runs}: run run_study.py first (it writes the shared split)'
+    eval_csv, table_used = (os.path.abspath(os.path.join(a.runs, f)) for f in ('eval_proteins.csv', 'table_used.csv'))     # written by run_study.py
+    assert os.path.exists(eval_csv) and os.path.exists(table_used), f'{a.runs}: run run_study.py first (it writes the shared split)'
 
     preds = {}
     for name in [v for v in a.variants.split(',') if v]:
@@ -105,7 +104,7 @@ def main():
         if not os.path.isdir(run_dir):
             print(f'[analyze] skip missing run {run_dir}', flush=True)
             continue
-        preds.update(predict_paths(run_dir, test_csv, out, os.path.abspath(a.tsv), a.cache_dir, a.dry_run))
+        preds.update(predict_paths(run_dir, eval_csv, out, os.path.abspath(a.tsv), a.cache_dir, a.dry_run))
 
     cmd = [sys.executable, 'benchmark/score.py', '--table', table_used,
            '--min-count', str(a.min_count), '--out', os.path.join(out, 'scores')]

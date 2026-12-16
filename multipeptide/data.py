@@ -11,6 +11,7 @@ from . import atomic
 from .columns import clean_seq, detect
 from .features import encode_tabular, fit_array, fit_tabular, load_array, resolve_path
 from .fetch import Resolver
+from .homology import related_pairs
 from . import forces as forces_mod
 from .plm import seq_key
 from .targets import Target, _clean, infer_kind
@@ -105,16 +106,18 @@ def _kmers(s, k=4):
     return {s[i:i + k] for i in range(len(s) - k + 1)}
 
 
-GROUP_KMER_THRESHOLD = 0.08      # 4-mer containment above which two proteins count as relatives (~>50-60% identity)
+GROUP_KMER_THRESHOLD = 0.08      # data.group_method 'kmer': 4-mer containment above which two proteins count as relatives (~>50-60% identity)
 
 
-def assign_groups(recs, thr=GROUP_KMER_THRESHOLD):
-    """Union-find groups of related proteins: user `group` column if given; else shared PDB entry
-    or 4-mer containment >= thr (approx. >50-60% identity; use a group column from MMseqs2 for a strict split)."""
+def assign_groups(recs, method='align', bits=40.0, cache_dir=None, thr=GROUP_KMER_THRESHOLD):
+    """Union-find groups of related proteins: the user `group` column if given; else a shared PDB entry, plus
+    method 'align': a Smith-Waterman local alignment of at least `bits` bits (multipeptide/homology.py; about 30% identity over 100 residues), or
+    method 'kmer': 4-mer containment >= thr (about 55% identity; fast, misses distant relatives)."""
     if all(r.get('user_group') for r in recs):
         for r in recs:
             r['group'] = r['user_group']
         return recs
+    assert method in ('align', 'kmer'), f"data.group_method must be 'align' or 'kmer', got {method!r}"
     n = len(recs)
     parent = list(range(n))
 
@@ -133,21 +136,39 @@ def assign_groups(recs, thr=GROUP_KMER_THRESHOLD):
                 parent[find(i)] = find(seen[k])
             else:
                 seen[k] = i
-    km = [_kmers(r['seq']) for r in recs]
-    inv = {}
-    for i, ks in enumerate(km):
-        for k in ks:
-            inv.setdefault(k, []).append(i)
-    for i, ks in enumerate(km):
-        for j, c in Counter(j for k in ks for j in inv[k] if j > i).items():
-            if c / max(1, min(len(ks), len(km[j]))) >= thr:
-                parent[find(i)] = find(j)
+    if method == 'align':
+        for i, j, _ in related_pairs([r['seq'] for r in recs], bits, cache_dir):
+            parent[find(i)] = find(j)
+    else:
+        km = [_kmers(r['seq']) for r in recs]
+        inv = {}
+        for i, ks in enumerate(km):
+            for k in ks:
+                inv.setdefault(k, []).append(i)
+        for i, ks in enumerate(km):
+            for j, c in Counter(j for k in ks for j in inv[k] if j > i).items():
+                if c / max(1, min(len(ks), len(km[j]))) >= thr:
+                    parent[find(i)] = find(j)
     for i, r in enumerate(recs):
         r['group'] = f'g{find(i)}'
     return recs
 
 
-def assign_split(recs, split_col_values, fractions, seed):
+def _greedy(groups, targets, rng):
+    """Whole groups (largest first, ties shuffled) go to the bucket furthest below its target size -> bucket index per group."""
+    order = sorted(range(len(groups)), key=lambda i: (-len(groups[i]), rng.random()))
+    cnt, tgt, where = np.zeros(len(targets)), np.asarray(targets, dtype=float), {}
+    for i in order:
+        k = int(np.argmax((tgt - cnt) / tgt))
+        where[i] = k
+        cnt[k] += len(groups[i])
+    return where
+
+
+def assign_split(recs, split_col_values, fractions, seed, folds=1, fold=0):
+    """train / valid / test from the table's split column, else group-aware (a group never straddles two splits).
+    folds = 1: one split with `fractions`. folds = K > 1: K-fold cross-validation over the groups; fold `fold` is the test split, so over the K folds
+    every protein is tested exactly once; the validation split (fractions[1] of all proteins) is drawn from the other folds and the rest trains."""
     if split_col_values is not None:
         norm = {'train': 'train', 'training': 'train', 'valid': 'valid', 'val': 'valid', 'validation': 'valid', 'dev': 'valid',
                 'test': 'test', 'testing': 'test'}
@@ -155,17 +176,27 @@ def assign_split(recs, split_col_values, fractions, seed):
             assert v.lower() in norm, f"split value {v!r} not in train/valid/test"
             r['split'] = norm[v.lower()]
         return recs
-    rng = np.random.default_rng(seed)
-    groups = {}
+    assert 0 <= fold < max(folds, 1), f'data.fold={fold} must be in 0..{folds - 1}'
+    by_group = {}
     for r in recs:
-        groups.setdefault(r['group'], []).append(r)
-    order = sorted(groups.values(), key=lambda g: (-len(g), rng.random()))
-    names, tgt, cnt = ('train', 'valid', 'test'), np.array(fractions) * len(recs), np.zeros(3)
-    for g in order:
-        k = int(np.argmax((tgt - cnt) / tgt))
+        by_group.setdefault(r['group'], []).append(r)
+    groups = list(by_group.values())
+    n = len(recs)
+    if folds <= 1:
+        where = _greedy(groups, np.array(fractions) * n, np.random.default_rng(seed))
+        names = ('train', 'valid', 'test')
+        for i, g in enumerate(groups):
+            for r in g:
+                r['split'] = names[where[i]]
+        return recs
+    in_fold = _greedy(groups, [n / folds] * folds, np.random.default_rng(seed))       # the same K folds for every `fold`
+    rest = [i for i in range(len(groups)) if in_fold[i] != fold]
+    n_valid = fractions[1] * n
+    sub = _greedy([groups[i] for i in rest], [n - n / folds - n_valid, n_valid], np.random.default_rng(seed + 1 + fold))
+    for i, g in enumerate(groups):
+        name = 'test' if in_fold[i] == fold else ('train', 'valid')[sub[rest.index(i)]]
         for r in g:
-            r['split'] = names[k]
-        cnt[k] += len(g)
+            r['split'] = name
     return recs
 
 
@@ -231,7 +262,7 @@ def make_records(df, seqs, structs, cols, d):
                          sxyz=None if h is None else torch.from_numpy(h['xyz']),
                          user_group=r[cols['group']] if cols['group'] else '',
                          ipr=[x for x in r[cols['interpro']].split(d['delimiter']) if x] if cols['interpro'] else []))
-    return assign_groups(recs)
+    return assign_groups(recs, d.get('group_method', 'align'), d.get('group_bits', 40.0), d.get('cache_dir'))
 
 
 def fit_targets(df, cols, cfg, train_mask, log):
@@ -273,7 +304,7 @@ def build_records(cfg, log=print, with_targets=True, feature_state=None, lookup_
         attach_features(recs, df, feature_state or [], base_dirs)
         return recs, [], feature_state or []
 
-    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], d.get('split_seed', 0))
+    assign_split(recs, df[cols['split']].tolist() if cols['split'] else None, d['fractions'], d.get('split_seed', 0), d.get('folds', 1), d.get('fold', 0))
     train_mask = np.array([r['split'] == 'train' for r in recs])
     assert train_mask.sum() > 0, 'no training rows'
     targets = fit_targets(df, cols, cfg, train_mask, log)
