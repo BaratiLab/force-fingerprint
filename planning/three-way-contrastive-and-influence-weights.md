@@ -30,9 +30,9 @@ The deck's earlier results (they used the 46-channel input), the DPFunc comparis
 ## Steps
 | # | Step | Files | Status |
 |---|------|-------|--------|
-| 1 | Pruned force features in every force model | config.yaml, multipeptide/forces.py, tests, docs | implemented; smoke suite not yet run on it |
-| 2 | `loss.align` (pairs, cube, both) and `loss.influence` | losses.py, pipeline.py, config.yaml | implemented; unit-tested |
-| 3 | Study arms `cube_struct_force`, `cr_struct_force_w03`, `cr_struct_force_w01`; paired comparisons | run_study.py, compare_arms.py, docs | implemented; dry run checked |
+| 1 | Pruned force features in every force model | config.yaml, multipeptide/forces.py, tests, docs | implemented; the smoke suite passes with it |
+| 2 | `loss.align` (pairs, cube, both) and `loss.influence` | losses.py, pipeline.py, config.yaml | implemented; unit-tested; trained on real force rows (smoke scale) |
+| 3 | Study arms `cube_struct_force`, `cr_struct_force_w03`, `cr_struct_force_w01`; paired comparisons | run_study.py, compare_arms.py, docs | implemented; dry run checked; compared in a smoke-scale study |
 | 4 | Study run on the GPU, 3 to 5 seeds, same split, every arm reported | run_study.sh | for the user |
 | 5 | B3, only if step 4 shows a teacher above chance | model.py | not started |
 

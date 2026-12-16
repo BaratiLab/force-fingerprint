@@ -4,9 +4,9 @@
 Make the study able to answer one question: does force (and structure) add anything to a sequence model? That needs (a) teachers that can learn from 409 training proteins and (b) an evaluation whose paired intervals are narrow enough to see a gain of about 0.01 Fmax.
 
 ## Evidence (real runs on this Mac, 2026-12-16, cheap models only, no network training)
-Scripts: `probe.py` and `probe_cv.py` in the session scratchpad. Step 1 below commits them to the repo so the numbers can be reproduced.
+Reproduce with `force_modality/pooled_probe.py` (`--cv 5` for the grouped cross-validation below, `--study <fold dir>` for the study's own split).
 
-Protocol of `probe_cv.py`: all 512 force proteins, grouped 5-fold cross-validation (alignment groups at 40 bits, so relatives are never split), 58 terms with at least 15 positive proteins (label-only choice), logistic regression per term, regularisation chosen by an inner grouped 3-fold on the training part only, 200-resample group bootstrap. Force input: mean and standard deviation over residues of each of the 20 pruned `_z` features (40 numbers per protein; the missing-value flags and the mask are not used).
+Protocol of `pooled_probe.py --cv 5`: all 512 force proteins, grouped 5-fold cross-validation (alignment groups at 40 bits, so relatives are never split), 58 terms with at least 15 positive proteins (label-only choice), logistic regression per term, regularisation chosen by an inner grouped 3-fold on the training part only, 200-resample group bootstrap. Force input: mean and standard deviation over residues of each of the 20 pruned `_z` features (40 numbers per protein; the missing-value flags and the mask are not used).
 
 | Model (out-of-fold Fmax, 512 proteins) | Fmax | 95% CI |
 |---|---|---|
@@ -18,7 +18,7 @@ Protocol of `probe_cv.py`: all 512 force proteins, grouped 5-fold cross-validati
 
 Paired differences (same proteins, group bootstrap): force − frequency +0.047 [+0.033, +0.062]; force − (length + composition) +0.021 [+0.006, +0.034]; (ESM-2 + force) − ESM-2 +0.009 [+0.002, +0.014]. Mean per-term AUC: force 0.644, length + composition 0.627, ESM-2 0.774; force exceeds 0.6 on 36 of 58 terms.
 
-On the study's own single split (409/52/51, 78 terms; `probe.py`, force input 80 numbers: mean, standard deviation and 10% and 90% quantiles of the 20 features): frequency 0.425, force pooled 0.488, ESM-2 mean 0.621, ESM-2 + force 0.626 (test Fmax, 51 proteins; one split, no interval).
+On the study's own single split (409/52/51, 78 terms; `pooled_probe.py` on the study's split, force input 80 numbers: mean, standard deviation and 10% and 90% quantiles of the 20 features): frequency 0.425, force pooled 0.488, ESM-2 mean 0.621, ESM-2 + force 0.626 (test Fmax, 51 proteins; one split, no interval).
 
 ## What this says
 1. **Force carries real but small function signal.** It beats frequency and beats protein length and composition, and it adds about 0.01 Fmax to a sequence embedding.
