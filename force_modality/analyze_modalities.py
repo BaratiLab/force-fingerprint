@@ -25,14 +25,12 @@ import sys
 import numpy as np
 from torch.utils.data import DataLoader
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..'))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, HERE)  # so `run_study` resolves whether this file is run as a script or imported
 
 from multipeptide.data import ProteinSet, build_records, collate  # noqa: E402
 from multipeptide.pipeline import apply_overrides, device, forward_all, get_plm, load_run  # noqa: E402
-from run_study import DEFAULT_VARIANTS  # noqa: E402  (the variant list lives in one place)
+from force_modality.run_study import DEFAULT_VARIANTS  # noqa: E402  (the variant list lives in one place)
 
 TARGET = 'go_terms'
 NAMES = {'seq': 'sequence', 'struct': 'structure'}

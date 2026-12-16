@@ -17,9 +17,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from run_study import SWEEP, TARGET, VARIANTS  # noqa: E402
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, ROOT)
+from force_modality.run_study import SWEEP, TARGET, VARIANTS  # noqa: E402
 
 BASE = ['struct_only', 'force_only']
 
