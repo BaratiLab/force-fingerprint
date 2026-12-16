@@ -37,6 +37,17 @@ def vocabulary(table, min_count):
     return sorted(t for t, n in c.items() if n >= min_count)
 
 
+def label_matrix(cells, terms):
+    """[proteins, terms] 0/1 matrix from the go_terms cells of a table (terms outside `terms` are ignored)."""
+    index = {t: i for i, t in enumerate(terms)}
+    y = np.zeros((len(cells), len(terms)), dtype=np.float32)
+    for r, cell in enumerate(cells):
+        for t in split_terms(cell):
+            if t in index:
+                y[r, index[t]] = 1
+    return y
+
+
 def read_predictions(path, terms):
     """-> {protein_id: vector over `terms`}"""
     index = {t: i for i, t in enumerate(terms)}
@@ -92,11 +103,7 @@ def main():
 
     ids = [p for p in test.protein_id if all(p in m for m in methods.values())]
     test = test.set_index('protein_id').loc[ids]
-    y = np.zeros((len(ids), len(terms)), dtype=np.float32)
-    for r, cell in enumerate(test.go_terms):
-        for t in split_terms(cell):
-            if t in index:
-                y[r, index[t]] = 1
+    y = label_matrix(test.go_terms, terms)
     has_label = y.sum(1) > 0
     print(f'{len(terms)} terms, {len(table[table.split == "test"])} test proteins in the table, {len(ids)} scored by every method '
           f'({int(has_label.sum())} with at least one label in the vocabulary)')

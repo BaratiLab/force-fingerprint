@@ -151,6 +151,10 @@ class Target:
 
 # ----------------------------------------------------------------------------- metrics
 def fmax(y, p, steps=100):
+    """Protein-centric Fmax (CAFA): precision is averaged over proteins with a prediction at the threshold, recall over proteins with at least one
+    true label; a protein without a true label (all its labels are outside the vocabulary) is not evaluated."""
+    has_true = y.sum(1) > 0
+    y, p = y[has_true], p[has_true]
     best, thr = 0.0, 0.5
     for t in np.linspace(0.01, 1.0, steps):
         pred = p >= t
@@ -159,7 +163,7 @@ def fmax(y, p, steps=100):
         has = npred > 0
         if not has.any():
             continue
-        prec, rec = (tp[has] / npred[has]).mean(), (tp / np.maximum(y.sum(1), 1)).mean()
+        prec, rec = (tp[has] / npred[has]).mean(), (tp / y.sum(1)).mean()
         if prec + rec > 0 and 2 * prec * rec / (prec + rec) > best:
             best, thr = 2 * prec * rec / (prec + rec), float(t)
     return best, thr

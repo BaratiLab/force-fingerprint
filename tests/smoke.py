@@ -374,6 +374,27 @@ def three_way_contrastive():
     print('  ok  contrastive: the cube loss finds the identity cube, masks homologs and missing inputs; influence weights scale the terms; bad settings stop the run', flush=True)
 
 
+def metric_and_study_consistency():
+    """Fmax evaluates only annotated proteins (CAFA); one label-matrix builder serves the scorer and the comparison; the comparison covers every study variant."""
+    import numpy as np
+    from benchmark.score import label_matrix
+    from force_modality import compare_arms, run_study
+    from multipeptide.targets import fmax
+    rng = np.random.default_rng(0)
+    y = (rng.random((20, 12)) < 0.25).astype(float)
+    y[3] = y[7] = 0
+    y[0, 0] = 1
+    keep = y.sum(1) > 0
+    p = rng.random((20, 12))
+    assert fmax(y, p) == fmax(y[keep], p[keep]), 'a protein without a true label must not change Fmax'
+    assert abs(fmax(y, y * 0.9 + 0.01)[0] - 1.0) < 1e-9, 'a perfect prediction scores 1 even when some proteins have no label in the vocabulary'
+    m = label_matrix(['GO:1;GO:2', '', 'GO:3;GO:0003674'], ['GO:1', 'GO:2', 'GO:3'])
+    assert m.tolist() == [[1, 1, 0], [0, 0, 0], [0, 0, 1]], m
+    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS), 'every study variant is compared, and nothing else'
+    assert compare_arms.PAIRS[:len(compare_arms.PRIMARY)] == compare_arms.PRIMARY and all(a in compare_arms.ARMS and b in compare_arms.ARMS for a, b in compare_arms.PAIRS)
+    print('  ok  Fmax counts only annotated proteins; one label builder; every variant is compared; primary pairs come first', flush=True)
+
+
 def cache_writes_are_atomic():
     """Jobs that run in parallel share the cache folder. One job re-writing a force array while another loads it ended in an EOFError; the writer now
     moves a finished file into place, so a reader sees the old or the new file and never half of one. A real force array is re-written many times
@@ -429,6 +450,7 @@ if __name__ == '__main__':
     study_variants()
     force_feature_selection()
     three_way_contrastive()
+    metric_and_study_consistency()
     cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]

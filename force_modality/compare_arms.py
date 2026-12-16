@@ -25,7 +25,7 @@ import pandas as pd
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, ROOT)
-from benchmark.score import read_predictions, split_terms, vocabulary  # noqa: E402
+from benchmark.score import label_matrix, read_predictions, vocabulary  # noqa: E402
 from multipeptide.targets import metrics  # noqa: E402
 
 ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+structure+force'),
@@ -44,8 +44,10 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         'structure only': ('struct_only', 'structure'),
         'force only': ('force_only', 'force')}
 MAIN = 'seq+struct+force, contrastive+residual'
-# (arm, reference); the first two are the main test (the full model against force removed, and against sequence only), then the ablations
-PAIRS = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
+# The two primary comparisons are fixed in advance: the full model against the same model without force, and against sequence only. Every other
+# pair is exploratory (ablations and baselines): about twenty intervals are drawn at 95%, so one of them may exclude zero by chance alone.
+PRIMARY = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence')]
+PAIRS = [*PRIMARY,
          (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
          ('seq+struct+force, contrastive', 'seq+struct+force, residual'), ('seq+struct+force, contrastive', 'sequence'),
          ('seq+struct, contrastive+residual', 'sequence'), ('seq+force, contrastive+residual', 'sequence'),
@@ -84,13 +86,8 @@ def main():
     table = pd.read_csv(os.path.join(a.runs, 'table_used.csv'), dtype=str).fillna('')
     group = pd.read_csv(os.path.join(a.runs, f'seed{a.seeds[0]}', arms_in['sequence'][0], 'proteins.csv'), dtype=str).set_index('id').group.to_dict()
     terms = vocabulary(table, a.min_count)
-    index = {t: i for i, t in enumerate(terms)}
     test = table[table.split == 'test'].set_index('protein_id')
-    y = np.zeros((len(test), len(terms)), np.float32)
-    for r, cell in enumerate(test.go_terms):
-        for t in split_terms(cell):
-            if t in index:
-                y[r, index[t]] = 1
+    y = label_matrix(test.go_terms, terms)
     keep = y.sum(1) > 0
     ids, y = np.array(test.index)[keep], y[keep]
     print(f'{len(terms)} terms; {len(test)} test proteins, {len(ids)} with a label in the vocabulary (the same for every arm and seed)')
@@ -128,20 +125,22 @@ def main():
             point = [arms[(arms.seed == s) & (arms.arm == arm)][m].item() - arms[(arms.seed == s) & (arms.arm == ref)][m].item() for s in a.seeds]
             for s, d, b in zip(a.seeds, point, per):
                 lo, hi = np.quantile(b, [.025, .975])
-                rows.append(dict(metric=m, arm=arm, reference=ref, seed=str(s), diff=d, ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
+                rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=str(s), diff=d, ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
             avg = per.mean(0)
             lo, hi = np.quantile(avg, [.025, .975])
-            rows.append(dict(metric=m, arm=arm, reference=ref, seed=f'mean of {len(a.seeds)}', diff=float(np.mean(point)), ci_low=lo, ci_high=hi,
-                             verdict=verdict(lo, hi)))
+            rows.append(dict(metric=m, arm=arm, reference=ref, primary=(arm, ref) in PRIMARY, seed=f'mean of {len(a.seeds)}', diff=float(np.mean(point)),
+                             ci_low=lo, ci_high=hi, verdict=verdict(lo, hi)))
     res = pd.DataFrame(rows)
     res.to_csv(os.path.join(a.out, 'comparison.csv'), index=False)
 
     mean = arms.groupby('arm', sort=False)[list(METRICS)].agg(['mean', 'std']).round(3)
     summ = res[res.seed.str.startswith('mean')].drop(columns='seed').round(3)
+    primary, other = summ[summ.primary].drop(columns='primary'), summ[~summ.primary].drop(columns='primary')
     with open(os.path.join(a.out, 'comparison.md'), 'w') as f:
         f.write(f'{len(ids)} test proteins, {len(terms)} GO terms, seeds {a.seeds}; paired bootstrap over test-protein groups ({a.n_boot} resamples).\n\n')
         f.write('Every arm (mean and standard deviation over seeds):\n\n' + mean.to_string() + '\n\n')
-        f.write('Differences, arm minus reference, seed average with 95% paired-bootstrap interval:\n\n' + summ.to_string(index=False) + '\n\n')
+        f.write('Primary comparisons (fixed in advance), arm minus reference, seed average with 95% paired-bootstrap interval:\n\n' + primary.to_string(index=False) + '\n\n')
+        f.write('Exploratory comparisons (ablations and baselines; no correction for the number of intervals, so read a lone gain with care):\n\n' + other.to_string(index=False) + '\n\n')
         f.write('Per seed:\n\n' + res[~res.seed.str.startswith('mean')].round(3).to_string(index=False) + '\n')
     print(open(os.path.join(a.out, 'comparison.md')).read())
 

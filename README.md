@@ -204,7 +204,7 @@ One-off preparation: embeddings ~0.1 s per sequence; first structure lookup 0.1-
 
 ## 12. What is tested, and the limits
 
-* `python tests/smoke.py` (about 6 minutes, real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus extra runs for the residual head, the force modality and a pure sequence model:
+* `python tests/smoke.py` (about 12 minutes on a laptop with `FORCE_TSV` set to the force table, less without it, as the force sections are then skipped; real proteins from the bundled demo data, no network) trains one epoch of two scenarios that cover every option, plus extra runs for the residual head, the force modality and a pure sequence model:
   **A, sequence at inference** = the default configuration (naive structure network, no InterPro guide; teacher/student training, one model per target, sequence-only prediction), and
   **B, sequence + structure at inference** = one joint model with a tabular feature group, per-residue array features (all keys, on real values, some proteins without a file) and a user `group` column, predicted on the sequence alone and with `--structure on`.
   It also checks the pLDDT filter on real AlphaFold and experimental files, input features leaving the target list, the loud failure on a mistyped setting, the residual head (starts at the sequence model; no leak from the sequence expert into other paths), teacher checks, and a force-modality run on a synthetic force table (same proteins as its sequence-only control; the deployed sequence path predicts without the table). It passes. Real force results are not part of the tests.
