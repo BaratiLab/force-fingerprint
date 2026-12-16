@@ -16,6 +16,8 @@ MLP of a few thousand weights; the graph networks of the earlier studies are the
               con_struct_force  sequence + structure + force   contrastive (all 3 pairs), gated head, no residual head   (removes the residual head)
               cr_struct         sequence + structure           contrastive + residual         (removes force)
               cr_force          sequence + force               contrastive + residual         (removes structure)
+              dis_struct_force  sequence + structure + force   residual head + distillation   (the sequence-only score is pulled towards the combined score of the same pass)
+              cr_dis_struct_force  the main test plus distillation   (what distillation adds to the contrastive teaching)
               res_struct        sequence + structure           residual head only
               res_force         sequence + force               residual head only
               res_struct_force_graph | cr_struct_force_graph   the residual-only arm and the main test with 256-wide, 8-layer graph networks instead of the pooled encoders
@@ -28,12 +30,14 @@ MLP of a few thousand weights; the graph networks of the earlier studies are the
   optional    (--extra; compared by compare_arms.py when present)
               res_struct_force_oof | cr_struct_force_oof   the residual-only arm and the main test with the gains learned on cross-fitted teacher scores
                                                            (train.oof_folds=5: each teacher also trained on 4/5 of the training proteins to score the other 1/5)
+              dis_struct | dis_force | dis_struct_force_oof   distillation with one teacher, and with the combined score built on cross-fitted teacher scores
               res_struct_force_selall   residual-only arm whose epoch is picked on every input (train.select_on=all), so the gains are validated
               res_struct_force_aa | struct_aa_only | force_aa_only   the encoders also see the amino-acid type (pooled: the composition; residual-only)
               cr_struct_force_shuf   the main test with the force rows shuffled
               res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only
 "Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
-embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
+embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m. "Distillation" = loss.lambda_distill: in the last training step the sequence-only score E_seq is also
+pulled towards the combined score E_seq + sum g_m E_m of the same pass (held fixed), so the sequence path absorbs what the other inputs add.
 In the other variants a teacher is first trained alone on the targets and then frozen (residual-only), or trained alone and then co-adapted in
 phase J before it is frozen (contrastive). struct_only and force_only are runs of their own (train.solo): that first phase alone, with no
 sequence training, no other input and no contrastive term, each trained and early-stopped like `seq_only` is.
@@ -86,6 +90,7 @@ FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              #
 BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
 AA = ['struct_encoder.residue_type=true', 'force_encoder.residue_type=true']   # residual-only: the encoders then also see the sequence of the structure's chain
 GRAPH = ['struct_encoder.kind=graph', 'struct_encoder.dim=256', 'force_encoder.kind=graph', 'force_encoder.dim=256']   # the 256-wide, 8-layer graph networks of the earlier studies
+DISTILL = ['loss.lambda_distill=1.0']                                          # teaching by imitation: the sequence-only score is pulled towards the combined score (residual head)
 LC = ['force_encoder.stats=[length,composition]']                              # the force input replaced by the chain's length and amino-acid composition (control)
 
 # name -> (structure flag of `mp.py train`, uses the force table, extra --set, contrastive)
@@ -96,6 +101,8 @@ VARIANTS = {
     'cr_struct_force_w03': ('on', True, [*BOTH, 'loss.influence={struct: 0.3, force: 0.3}'], True),   # the main test with the teachers teaching at 0.3 / 0.1 of full strength;
     'cr_struct_force_w01': ('on', True, [*BOTH, 'loss.influence={struct: 0.1, force: 0.1}'], True),   # 0 is res_struct_force, 1 is the main test
     'con_struct_force':    ('on', True, BOTH, True),                           # contrastive without the residual head
+    'dis_struct_force':    ('on', True, [*BOTH, *DISTILL], False),            # the residual arm plus distillation (no contrastive term)
+    'cr_dis_struct_force': ('on', True, [*BOTH, *DISTILL], True),             # the main test plus distillation
     'cr_struct':           ('on', False, STRUCT, True),
     'cr_force':            ('on', True, FORCE, True),
     'res_struct':          ('on', False, STRUCT, False),
@@ -111,6 +118,9 @@ VARIANTS = {
     # extensions (--variants): each changes one thing of a residual-only or main-test arm
     'res_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], False),            # the gains are learned on cross-fitted teacher scores of the training proteins
     'cr_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], True),              # the same for the main test
+    'dis_struct':          ('on', False, [*STRUCT, *DISTILL], False),            # distillation with one teacher
+    'dis_force':           ('on', True, [*FORCE, *DISTILL], False),
+    'dis_struct_force_oof': ('on', True, [*BOTH, *DISTILL, 'train.oof_folds=5'], False),   # distilling the combined score built on cross-fitted teacher scores
     'res_struct_force_selall': ('on', True, [*BOTH, 'train.select_on=all'], False),       # the epoch is picked on every input, so the gains are validated
     'res_struct_force_aa': ('on', True, [*BOTH, *AA], False),                             # both encoders also see the amino-acid type
     'struct_aa_only':      ('on', False, [*STRUCT, 'train.solo=struct', 'struct_encoder.residue_type=true'], False),
@@ -136,10 +146,10 @@ SWEEP = [n for n in VARIANTS if n.startswith(('struct_only_', 'force_only_'))]
 
 MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
-ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force',
+ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'dis_struct_force', 'cr_dis_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force',
         'res_struct_force_graph', 'cr_struct_force_graph', 'res_lc', 'res_force_shuf', 'seq_only', 'struct_only', 'force_only']
 CONTROLS = ['cr_struct_force_shuf']                        # shuffled-force control of the main test: add it (--extra) when a force arm shows a gain
-EXTENSIONS = ['res_struct_force_oof', 'cr_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
+EXTENSIONS = ['res_struct_force_oof', 'cr_struct_force_oof', 'dis_struct', 'dis_force', 'dis_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 

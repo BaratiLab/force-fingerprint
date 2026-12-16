@@ -17,6 +17,9 @@ Two arms swap the pooled structure and force encoders for the 256-wide graph net
 pooled_probe.py) are logistic regressions on per-protein summaries fitted on the same training proteins: `probe_esm` is the floor for the sequence model, and
 `probe_esm_force` against `probe_esm_lc` asks the force question at a size the data can fit.
 
+Distillation arms (`dis_*`, `cr_dis_*`) pull the sequence-only score towards the combined score of the same pass; each is compared with its twin without the
+distillation term, which is what the term adds.
+
 Late fusion is the baseline with no joint training at all: the three single-input runs are blended as z = z_sequence + w_structure z_structure +
 w_force z_force (z = logit of the predicted probability), the weights fitted on the validation proteins only (two numbers). If the structure and force
 networks carry nothing beyond the sequence the weights go to about 0 and the blend scores like `seq_only`; any joint-training arm has to beat it to
@@ -84,6 +87,12 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         # the graph networks of the earlier studies in place of the pooled encoders
         'seq+struct+force, residual, graph networks': ('res_struct_force_graph', 'sequence+structure+force'),
         'seq+struct+force, contrastive+residual, graph networks': ('cr_struct_force_graph', 'sequence+structure+force'),
+        # distillation: the sequence-only score pulled towards the combined score of the same pass
+        'seq+struct+force, distillation+residual': ('dis_struct_force', 'sequence+structure+force'),
+        'seq+struct+force, contrastive+distillation+residual': ('cr_dis_struct_force', 'sequence+structure+force'),
+        'seq+struct, distillation+residual': ('dis_struct', 'sequence+structure'),
+        'seq+force, distillation+residual': ('dis_force', 'sequence+force'),
+        'seq+struct+force, distillation+residual, cross-fitted': ('dis_struct_force_oof', 'sequence+structure+force'),
         # controls: trained with every protein's force rows in random order, and with the chain's length and composition in place of force
         'seq+struct+force, contrastive+residual, force shuffled': ('cr_struct_force_shuf', 'sequence+structure+force'),
         'seq+force, residual, force shuffled': ('res_force_shuf', 'sequence+force'),
@@ -116,7 +125,13 @@ TEACHING = [(MAIN + D, 'seq+struct+force, residual' + D), ('seq+struct+force, re
             ('seq+struct+force, contrastive' + D, 'sequence'), ('seq+struct+force, cube+residual' + D, 'sequence'), ('seq+struct+force, cube+residual' + D, MAIN + D),
             ('seq+struct+force, contrastive 0.3+residual' + D, MAIN + D), ('seq+struct+force, contrastive 0.1+residual' + D, MAIN + D),
             (MAIN + D, 'seq+struct+force, contrastive+residual, force shuffled' + D), ('seq+force, residual' + D, 'seq+length+composition, residual' + D),
-            ('seq+struct+force, contrastive+residual, graph networks' + D, MAIN + D), (MAIN + D, 'probe: ESM-2')]
+            ('seq+struct+force, contrastive+residual, graph networks' + D, MAIN + D), (MAIN + D, 'probe: ESM-2'),
+            # distillation: what it adds to the residual arm and to the main test, with one teacher, and on cross-fitted scores
+            ('seq+struct+force, distillation+residual' + D, 'sequence'), ('seq+struct+force, distillation+residual' + D, 'seq+struct+force, residual' + D),
+            ('seq+struct+force, contrastive+distillation+residual' + D, 'sequence'), ('seq+struct+force, contrastive+distillation+residual' + D, MAIN + D),
+            ('seq+struct, distillation+residual' + D, 'sequence'), ('seq+struct, distillation+residual' + D, 'seq+struct, residual' + D),
+            ('seq+force, distillation+residual' + D, 'sequence'), ('seq+force, distillation+residual' + D, 'seq+force, residual' + D),
+            ('seq+struct+force, distillation+residual, cross-fitted' + D, 'seq+struct+force, distillation+residual' + D)]
 PAIRS = [*PRIMARY, *TEACHING, (MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
          (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
          ('seq+struct+force, contrastive', 'seq+struct+force, residual'), ('seq+struct+force, contrastive', 'sequence'),

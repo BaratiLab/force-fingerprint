@@ -136,6 +136,19 @@ class Target:
         w = y * self.pos_weight.to(l.device) + (1 - y)
         return (w * F.binary_cross_entropy_with_logits(l, y, reduction='none')).mean()
 
+    def distill(self, student, teacher, temp=1.0):
+        """How far the student's prediction (logits [B, dim]) is from the teacher's, which is held fixed; zero when they agree. Binary and multilabel: the KL
+        divergence between the Bernoulli probabilities at temperature `temp`; multiclass: between the softmax distributions; regression: smooth L1.
+        Multiplied by temp**2 so that its gradient keeps its size when the temperature changes."""
+        teacher = teacher.detach()
+        if self.kind == 'regression':
+            return F.smooth_l1_loss(student[:, 0], teacher[:, 0])
+        if self.kind == 'multiclass':
+            return F.kl_div(F.log_softmax(student / temp, 1), F.softmax(teacher / temp, 1), reduction='batchmean') * temp ** 2
+        pt = torch.sigmoid(teacher / temp)
+        bce = lambda logits: F.binary_cross_entropy_with_logits(logits / temp, pt, reduction='none')
+        return (bce(student) - bce(teacher)).mean() * temp ** 2
+
     # ---- (de)serialisation ----------------------------------------------------
     def state(self):
         return dict(name=self.name, kind=self.kind, classes=self.classes, mean=self.mean, std=self.std,

@@ -59,6 +59,15 @@ def align_loss(out, groups, mode='pairs', influence=None):
     return torch.stack(parts).mean() if parts else groups.new_zeros((), dtype=torch.float)
 
 
+def distill_loss(out, targets, temp=1.0):
+    """Teaching by imitation: the sequence-only score of every target must match the model's combined score of the same forward pass (the structure and
+    force scores visible), which is held fixed. With the residual head the sequence-only score is the sequence expert, which is exactly what is deployed
+    when only the sequence is given. Where no other input is visible the two scores are equal and nothing is learned. The combined score is the label loss's
+    business; this term only removes the incentive for the sequence path to leave to the other inputs what they could tell it."""
+    ls = [t.distill(out['expert']['seq'][t.name], out['logits'][t.name], temp) for t in targets]
+    return torch.stack(ls).mean() if ls else out['scale'] * 0
+
+
 def task_loss(out, batch, targets):
     """Mean over the targets that have labelled rows in the batch (missing labels are masked, not imputed)."""
     ls = [l for t in targets if (l := t.loss(out['logits'][t.name], batch['y'][t.name], batch['m'][t.name])) is not None]

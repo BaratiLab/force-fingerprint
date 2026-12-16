@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 
 from .data import LengthBuckets, ProteinSet, balance_groups, build_records, collate, domain_vocab
 from .diagnostics import alignment_report
-from .losses import align_loss, expert_loss, task_loss
+from .losses import align_loss, distill_loss, expert_loss, task_loss
 from .model import MultiPeptide
 from .plm import embed_sequences
 from .targets import PRIMARY, Target, bootstrap_ci, metrics, score
@@ -169,7 +169,7 @@ def fit(model, name, params, epochs, loss_fn, val_use, loaders, targets, cfg, de
         model.train()
         for m in frozen:
             m.eval()
-        agg, nb = np.zeros(4), 0
+        agg, nb = np.zeros(5), 0
         for b in tr_l:
             bd = to_dev(b, dev)
             gid = torch.tensor([hash(g) % (2 ** 31) for g in b['groups']], device=dev)
@@ -178,15 +178,15 @@ def fit(model, name, params, epochs, loss_fn, val_use, loaders, targets, cfg, de
             loss.backward()
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.grad is not None], 1.0)
             opt.step(); sched.step()
-            agg += [loss.item(), *parts]; nb += 1
+            agg += [loss.item(), *parts, *[0.0] * (4 - len(parts))]; nb += 1
         agg /= max(nb, 1)
         if dev.type == 'mps':          # the MPS allocator fragments over epochs with varying shapes; releasing keeps epoch time flat
             torch.mps.empty_cache()
         t_train = time.time() - t0
         va = score_split(forward_all(model, va_l, targets, dev, val_use), targets)
         sc = mean_score(va)
-        hist.append(dict(phase=name, epoch=ep, loss=agg[0], task=agg[1], align=agg[2], expert=agg[3], val_score=sc, val={k: v['score'] for k, v in va.items()}))
-        log(f'[{name}] ep{ep:03d} loss {agg[0]:.3f} (task {agg[1]:.3f} align {agg[2]:.3f} expert {agg[3]:.3f}) | val ' +
+        hist.append(dict(phase=name, epoch=ep, loss=agg[0], task=agg[1], align=agg[2], expert=agg[3], distill=agg[4], val_score=sc, val={k: v['score'] for k, v in va.items()}))
+        log(f'[{name}] ep{ep:03d} loss {agg[0]:.3f} (task {agg[1]:.3f} align {agg[2]:.3f} expert {agg[3]:.3f}' + (f' distill {agg[4]:.3f}' if l_.get('lambda_distill', 0) > 0 and name in ('student', 'train') else '') + ') | val ' +
             ' '.join(f"{k}={v['score']:.3f}" for k, v in va.items()) + f' | T={1 / model.logit_scale.exp().item():.3f} | {t_train:.0f}s train + {time.time() - t0 - t_train:.0f}s val')
         if sc > best:
             best, bad, best_state = sc, 0, copy.deepcopy(model.state_dict())
@@ -402,6 +402,10 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     bad = sorted(set(l_['influence']) - set(model.mods))
     assert not bad, f'loss.influence names inputs this run does not have: {bad} (have {list(model.mods)})'
     solo = t_.get('solo')
+    if l_['lambda_distill'] > 0:
+        assert model.residual, "loss.lambda_distill needs model.head=residual: only there is the sequence-only score a part of the prediction that the combined score adds to"
+        assert not solo and len(model.mods) > 1, 'loss.lambda_distill needs the sequence and at least one more input (it teaches the sequence path what they add)'
+        assert l_['distill_temp'] > 0, 'loss.distill_temp must be positive'
     if solo:
         return train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log)
     teacher = pick_teachers(cfg, model)
@@ -449,16 +453,18 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
 
     # ---- phase B: distill into the seq deploy path under the contrastive loss (loss.align, loss.influence)
     gain_l1 = l_.get('gain_l1', 0.0) if model.residual else 0.0
+    distill = l_['lambda_distill'] > 0
 
     def student_loss(m_, bd, gid):
         out = m_(bd)
         lt = task_loss(out, bd, targets)
         la = align_loss(out, gid, l_['align'], l_['influence']) if l_['lambda_align'] > 0 else lt * 0
         lu = expert_loss(out, bd, targets, only=student)
-        loss = lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la
+        ld = distill_loss(out, targets, l_['distill_temp']) if distill else lt * 0
+        loss = lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la + l_['lambda_distill'] * ld
         if gain_l1 > 0:
             loss = loss + gain_l1 * model.gain_penalty()
-        return loss, [lt.item(), la.item(), lu.item()]
+        return loss, [lt.item(), la.item(), lu.item(), ld.item()]
     select = ('seq',) if t_.get('select_on', 'seq') == 'seq' else None            # the validation path that picks the epoch: the deployed sequence path, or every input
     h, _ = fit(model, 'student' if teacher else 'train', [p for p in model.parameters() if p.requires_grad], t_['epochs'], student_loss,
                select, loaders[:2], targets, cfg, dev, log, frozen=frozen)

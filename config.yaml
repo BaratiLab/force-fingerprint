@@ -93,6 +93,8 @@ loss:                         # L = L_task + lambda_align * L_align
   align: pairs                # the contrastive term: pairs = InfoNCE per pair of inputs; cube = three-way InfoNCE per triple of inputs (needs three inputs, else pairs); both = the mean of the two
   influence: {}               # per-input weight of that term, e.g. {struct: 0.3, force: 0.3}; a term is scaled by the product of the weights of its inputs; missing = 1, 0 = that input does not teach
   lambda_expert: 0.5          # weight of the per-modality auxiliary (expert) losses
+  lambda_distill: 0.0         # residual head only: weight of the distillation term, which pulls the sequence-only score towards the combined score (structure and force visible) of the same pass; 0 = off
+  distill_temp: 2.0           # temperature of the distillation (soft probabilities sigmoid(logit / T)); higher = softer
   gain_l1: 0.0                # residual head only: L1 penalty on the gains g (shrinks modalities that do not help; try 1e-3 .. 1e-2)
   control_lr: 1.0e-2          # learning rate of the contrastive temperature and the modality gates (they need a larger step than the encoders to move)
 

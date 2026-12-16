@@ -46,9 +46,11 @@ Decision taken: pooled encoders are the default teachers; the graph networks sta
 | 3 | Controls and graph ablations: `res_lc`, `res_force_shuf` in the default arms; `res_struct_force_graph`, `cr_struct_force_graph`; sweep over pooled widths and graph sizes | `force_modality/run_study.py`, `force_modality/compare_arms.py` | implemented; dry run and smoke-scale study executed |
 | 4 | Grouped 5-fold over all 512 proteins as the default evaluation | `force_modality/run_study.sh`, docs | implemented (`FOLDS=5` default); a 2-fold smoke-scale study executed |
 | 5 | The floor: probes are arms of the comparison (`probe_esm` against `seq_only`) | `force_modality/compare_arms.py` | implemented; compared in the smoke-scale study |
-| 6 | Tests, audit, docs, commit and push | all | see the commit |
+| 6 | Teaching-first comparison: every arm with extra inputs is also scored deployed (sequence only); the primary comparisons are about teaching; a retrieval table says whether the contrastive alignment works | `force_modality/compare_arms.py`, `multipeptide/diagnostics.py` | implemented; compared in a 2-fold smoke-scale study |
+| 7 | Distillation (`loss.lambda_distill`): the sequence-only score is pulled towards the combined score of the same pass; arms `dis_struct_force`, `cr_dis_struct_force`, extensions `dis_struct`, `dis_force`, `dis_struct_force_oof` | `multipeptide/targets.py`, `losses.py`, `pipeline.py`, `config.yaml`, `force_modality/run_study.py`, `compare_arms.py` | implemented; loss unit-tested for all four target kinds; trained on the demo data and on real force rows (smoke scale); a 1-fold smoke-scale study compared every new arm |
+| 8 | Tests, audit, docs, commit and push | all | see the commit |
 
-Not done: the teacher sweep and the full-size study (GPU), and the pooled structure probe.
+Not done: the teacher sweep and the full-size study (GPU), and the pooled structure probe. The distillation arms are bounded by the residual gains (the target is E_seq + sum g E_m), so at the gain sizes of the earlier runs (at most about 0.07) they may have little to transfer; the study answers that.
 
 ## Verification
 Cheap, on this Mac:

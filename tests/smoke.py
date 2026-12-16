@@ -309,6 +309,9 @@ def study_variants():
     lc = next(c for n, c in zip(ARMS, cmds) if n == 'res_lc')
     assert 'force_encoder.stats=[length,composition]' in lc and 'loss.lambda_align=0' in lc and 'train.teachers=[force]' in lc, 'the length + composition control is residual-only'
     assert sum('pooled_probe.py' in l for l in r.stdout.splitlines()) == 1, 'the probes run once per study folder'
+    dis = {n: c for n, c in zip(ARMS, cmds) if 'loss.lambda_distill' in c}
+    assert set(dis) == {'dis_struct_force', 'cr_dis_struct_force'} and all('loss.lambda_distill=1.0' in c and 'model.head=residual' in c for c in dis.values()), 'only the two distillation arms distil, with the residual head'
+    assert 'loss.lambda_align=0' in dis['dis_struct_force'] and 'loss.lambda_align=0' not in dis['cr_dis_struct_force'], 'distillation alone has no contrastive term; with the main test it keeps it'
     cube = next(c for n, c in zip(ARMS, cmds) if n == 'cube_struct_force')
     assert 'loss.align=cube' in cube and 'loss.influence' not in cube, 'the cube arm changes only the contrastive loss'
     for name, w in (('cr_struct_force_w03', '0.3'), ('cr_struct_force_w01', '0.1')):
@@ -461,6 +464,31 @@ def probes_find_planted_signal():
     Y2[~tr] = 1 - Y2[~tr]
     assert choose_C(X, Y2, tr, groups) == C, 'the regularisation must not depend on the labels of the held-out rows'
     print('  ok  probes: a planted signal is found, a missing one is not; the regularisation uses the training rows only', flush=True)
+
+
+def distillation_loss():
+    """Distillation: zero when the sequence-only score equals the combined score, positive otherwise, with a gradient into the sequence-only score only
+    (the combined score is held fixed), pointing towards the combined score; every target kind has one."""
+    import torch
+    from multipeptide.losses import distill_loss
+    from multipeptide.targets import Target
+    torch.manual_seed(0)
+    for kind, dim in (('multilabel', 6), ('binary', 1), ('multiclass', 4), ('regression', 1)):
+        t = Target('x', kind)
+        s_, c_ = torch.randn(8, dim, requires_grad=True), torch.randn(8, dim, requires_grad=True)
+        assert float(t.distill(s_.detach().clone().requires_grad_(), s_.detach(), 2.0)) == 0.0, f'{kind}: equal scores must cost nothing'
+        d = t.distill(s_, c_, 2.0)
+        d.backward()
+        assert float(d) > 0 and s_.grad.abs().sum() > 0 and c_.grad is None, f'{kind}: the combined score is fixed, the sequence-only score learns'
+    t = Target('x', 'multilabel')
+    s_ = torch.zeros(1, 3, requires_grad=True)
+    t.distill(s_, torch.tensor([[2.0, 0.0, -2.0]]), 2.0).backward()
+    assert s_.grad[0, 0] < 0 and s_.grad[0, 1] == 0 and s_.grad[0, 2] > 0, 'the sequence-only score moves towards the combined score'
+    seq_only, combined = torch.randn(5, 3, requires_grad=True), torch.randn(5, 3, requires_grad=True)
+    out = dict(expert={'seq': {'x': seq_only}}, logits={'x': combined}, scale=torch.tensor(1.0))
+    distill_loss(out, [t], 2.0).backward()
+    assert seq_only.grad.abs().sum() > 0 and combined.grad is None, 'distill_loss moves only the sequence expert'
+    print('  ok  distillation: zero at agreement, a gradient only into the sequence-only score and towards the combined one, for all four target kinds', flush=True)
 
 
 def alignment_diagnostic():
@@ -776,6 +804,7 @@ if __name__ == '__main__':
     residue_type_and_cross_fitting()
     pooled_encoders()
     probes_find_planted_signal()
+    distillation_loss()
     alignment_diagnostic()
     metric_and_study_consistency()
     cache_writes_are_atomic()
@@ -825,6 +854,16 @@ if __name__ == '__main__':
     r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_lc_stats")}', 'force_encoder.stats=[length,composition]', stdin=subprocess.DEVNULL)
     assert r.returncode != 0 and 'force_encoder.stats' in r.stderr and 'carry the amino-acid sequence' in r.stderr, 'length + composition with the contrastive loss must stop the run\n' + r.stderr[-600:]
     print('  ok  length + composition (a sequence-derived input) with the contrastive loss stops the run', flush=True)
+
+    print('distillation: the sequence-only score pulled towards the combined score')
+    ds, out = train('A_distill', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'loss.lambda_distill=1.0'], stdin=subprocess.DEVNULL)
+    assert 'distill ' in out and 'teacher weights identical after phase B (frozen)' in out, out[-1500:]
+    show('A  residual head + distillation (with the contrastive term)', ds)
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_distill_gated")}', 'model.head=gated', 'loss.lambda_distill=1.0', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'loss.lambda_distill needs model.head=residual' in r.stderr, 'distillation with the gated head must stop the run\n' + r.stderr[-600:]
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_distill_seqonly")}', 'model.head=residual', 'train.teachers=[]', 'structure.as_modality=false', 'loss.lambda_distill=1.0', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'loss.lambda_distill needs the sequence and at least one more input' in r.stderr, 'distillation without another input must stop the run\n' + r.stderr[-600:]
+    print('  ok  distillation needs the residual head and a second input: both mistakes stop the run', flush=True)
 
     print('residue type, cross-fitted teacher scores, epoch picked on every input')
     rt, out = train('A_residue_type', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.solo=struct', 'struct_encoder.residue_type=true'], stdin=subprocess.DEVNULL)
@@ -892,6 +931,9 @@ if __name__ == '__main__':
                                                 'force_encoder.kind=graph', 'force_encoder.dim=64', 'force_encoder.layers=2'], csv=sub, stdin=subprocess.DEVNULL)
         assert 'teacher weights identical after phase B (frozen)' in out, out[-1500:]
         show('F  sequence + structure + force with graph networks (residual only)', f7)
+        f9, out = train('F_distill', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]', 'structure.as_modality=true', 'loss.lambda_distill=1.0'], csv=sub, stdin=subprocess.DEVNULL)
+        assert 'distill ' in out and 'teacher weights identical after phase B (frozen)' in out and '[joint] aligning' in out, out[-1500:]
+        show('F  sequence + structure + force, contrastive (3 pairs) + residual + distillation', f9)
         f8, out = train('F_lc', fargs, sets=[*fsets, 'train.teachers=[force]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'force_encoder.stats=[length,composition]'], csv=sub, stdin=subprocess.DEVNULL)
         assert "freeze=['force']" in out, out[-1500:]
         show('F  sequence + length and composition in place of force (the control)', f8)
