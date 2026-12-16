@@ -12,7 +12,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from .data import LengthBuckets, ProteinSet, build_records, collate, domain_vocab
+from .data import LengthBuckets, ProteinSet, balance_groups, build_records, collate, domain_vocab
 from .diagnostics import alignment_report
 from .losses import align_loss, expert_loss, task_loss
 from .model import MultiPeptide
@@ -239,21 +239,75 @@ def fit_joint(model, loaders, targets, cfg, dev, log):
     return hist
 
 
-def make_loaders(recs, plm, dv, fstates, targets, t_):
-    """-> (train, valid, test) data loaders. Training batches are length-bucketed; evaluation batches are length-sorted (same results, far less
-    padding; the order is carried by the ids)."""
+def make_loader(recs, split, plm, dv, fstates, targets, t_, train=False, oof=None):
+    """Data loader of one split. Training batches are length-bucketed; evaluation batches are length-sorted (same results, far less padding;
+    the order is carried by the ids). `oof`: cross-fitted teacher scores for the batches (see ProteinSet)."""
     col = functools.partial(collate, targets=targets, fstates=fstates)
+    ds = ProteinSet(recs, split, plm, train, t_['coord_noise'] if train else 0, dv, fstates, oof)
+    lengths = [len(r['seq']) for r in ds.recs]
+    if not train:
+        o = np.argsort(lengths).tolist()
+        return DataLoader(ds, batch_sampler=[o[i:i + t_['batch_size']] for i in range(0, len(o), t_['batch_size'])], collate_fn=col)
+    if len(ds) > t_['batch_size']:
+        return DataLoader(ds, batch_sampler=LengthBuckets(lengths, t_['batch_size'], seed=t_['seed']), collate_fn=col)
+    return DataLoader(ds, batch_size=t_['batch_size'], shuffle=True, collate_fn=col)
 
-    def mk(split, train):
-        ds = ProteinSet(recs, split, plm, train, t_['coord_noise'] if train else 0, dv, fstates)
-        lengths = [len(r['seq']) for r in ds.recs]
-        if not train:
-            o = np.argsort(lengths).tolist()
-            return DataLoader(ds, batch_sampler=[o[i:i + t_['batch_size']] for i in range(0, len(o), t_['batch_size'])], collate_fn=col)
-        if len(ds) > t_['batch_size']:
-            return DataLoader(ds, batch_sampler=LengthBuckets(lengths, t_['batch_size'], seed=t_['seed']), collate_fn=col)
-        return DataLoader(ds, batch_size=t_['batch_size'], shuffle=True, collate_fn=col)
-    return mk('train', True), mk('valid', False), mk('test', False)
+
+def make_loaders(recs, plm, dv, fstates, targets, t_):
+    """-> (train, valid, test) data loaders."""
+    return tuple(make_loader(recs, s, plm, dv, fstates, targets, t_, train=s == 'train') for s in ('train', 'valid', 'test'))
+
+
+@torch.no_grad()
+def expert_logits(model, loader, k, dev):
+    """Raw expert logits of modality k alone, [proteins, sum of the targets' outputs], with the protein ids."""
+    model.eval()
+    ids, rows = [], []
+    for b in loader:
+        o = model(to_dev(b, dev), use=(k,))
+        ids += b['ids']
+        rows.append(torch.cat([o['expert'][k][t.name] for t in model.targets], -1).cpu())
+    return ids, torch.cat(rows).numpy() if rows else np.zeros((0, sum(model.outs)), np.float32)
+
+
+def cross_fit_gap(model, loader, oof, tk, targets, dev):
+    """(in-sample score, cross-fitted score) of teacher tk on the training proteins: how much the frozen teacher flatters itself there."""
+    acc = forward_all(model, loader, targets, dev, use=(tk,))
+    lg = torch.from_numpy(np.stack([oof[tk][i] for i in acc['ids']]))
+    alt = dict(acc, pred={t.name: t.to_pred(x).numpy() for t, x in zip(targets, torch.split(lg, model.outs, -1))})
+    return mean_score(score_split(acc, targets)), mean_score(score_split(alt, targets))
+
+
+def cross_fit_teachers(cfg, recs, plm, dv, fstates, targets, teachers, dev, log):
+    """Teacher scores of the training proteins that no teacher was trained on (stacking). A frozen teacher fits the training proteins far better
+    than it will fit anyone else, so the gains g of the residual head, learned on those in-sample scores, over-trust it. For each teacher modality
+    the training proteins are split by relative group into train.oof_folds folds; a fresh network is trained on the other folds (early-stopped on
+    the validation proteins, like any teacher) and scores the held-out fold. -> {modality: {protein id: expert logits}}; the teachers kept for
+    validation, test and deployment are still the ones trained on all training proteins."""
+    t_ = cfg['train']
+    k = int(t_['oof_folds'])
+    train = [r for r in recs if r['split'] == 'train']
+    members = {}
+    for i, r in enumerate(train):
+        members.setdefault(r['group'], []).append(i)
+    assert 2 <= k <= len(members), f'train.oof_folds={k} must be between 2 and the number of training groups ({len(members)})'
+    where = balance_groups(list(members.values()), [len(train) / k] * k, np.random.default_rng(cfg['data'].get('split_seed', 0) + 17))
+    fold = {train[i]['id']: where[j] for j, ix in enumerate(members.values()) for i in ix}
+    out = {}
+    for tk in teachers:
+        out[tk] = {}
+        for f in range(k):
+            held = {i for i, w in fold.items() if w == f}
+            sub = [dict(r, split='held') if r['id'] in held else r for r in recs]
+            torch.manual_seed(t_['seed'] + 1000 + f)
+            m = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
+            tr_l, va_l = (make_loader(sub, s, plm, dv, fstates, targets, t_, train=s == 'train') for s in ('train', 'valid'))
+            fit_teacher(m, tk, (tr_l, va_l), targets, cfg, dev, lambda msg, f=f: log(f'[cross-fit {f + 1}/{k}] ' + msg), freeze=False)
+            ids, lg = expert_logits(m, make_loader(sub, 'held', plm, dv, fstates, targets, t_), tk, dev)
+            out[tk].update(zip(ids, lg))
+            log(f'[cross-fit:{tk}] fold {f + 1}/{k}: {len(held)} training proteins scored by a teacher that did not see them')
+            del m
+    return out
 
 
 def evaluate_run(model, targets, loaders, student, dev, t_, out_dir):
@@ -337,6 +391,10 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         log('[domain] InterPro guide off (structure.domains=false): naive structure GNN')
     if cfg['structure'].get('use') and not cfg['structure'].get('as_modality', True):
         log('[structure] as_modality=false: coords loaded for force/geometry only; no structure encoder')
+    typed = [k for k in ('struct_encoder', 'force_encoder') if (cfg.get(k) or {}).get('residue_type')]
+    assert not typed or t_.get('solo') or l_['lambda_align'] == 0, \
+        f'{typed}: residue_type gives the graph network the amino-acid sequence, so aligning it with the sequence encoder is trivial; use it with loss.lambda_align=0 (residual head only)'
+    assert t_.get('select_on', 'seq') in ('seq', 'all'), f"train.select_on must be 'seq' or 'all', got {t_.get('select_on')!r}"
     loaders = make_loaders(recs, plm, dv, fstates, targets, t_)
     model = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
     bad = sorted(set(l_['influence']) - set(model.mods))
@@ -372,6 +430,15 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
             snapshot.append(p.detach().clone())
         log(f'[teacher:{k}] frozen after joint phase (the projection head stays trainable)')
 
+    # cross-fitted scores of the frozen teachers for the training proteins (train.oof_folds): the residual gains are learned on scores no teacher fitted
+    if freeze_teachers and t_.get('oof_folds', 0):
+        oof = cross_fit_teachers(cfg, recs, plm, dv, fstates, targets, freeze_teachers, dev, log)
+        eval_train = make_loader(recs, 'train', plm, dv, fstates, targets, t_)
+        for tk in freeze_teachers:
+            ins, cross = cross_fit_gap(model, eval_train, oof, tk, targets, dev)
+            log(f'[cross-fit:{tk}] score on the training proteins: in-sample {ins:.3f}, cross-fitted {cross:.3f} (the gap is what the gains would otherwise be fitted on)')
+        loaders = (make_loader(recs, 'train', plm, dv, fstates, targets, t_, train=True, oof=oof), *loaders[1:])
+
     # Hide frozen teachers at teacher_dropout; non-seq students at modality_dropout. Sequence is never hidden.
     drop = {k: model.mod_drop for k in student if k != 'seq'}
     drop.update({k: t_['teacher_dropout'] for k in freeze_teachers})
@@ -390,8 +457,9 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         if gain_l1 > 0:
             loss = loss + gain_l1 * model.gain_penalty()
         return loss, [lt.item(), la.item(), lu.item()]
+    select = ('seq',) if t_.get('select_on', 'seq') == 'seq' else None            # the validation path that picks the epoch: the deployed sequence path, or every input
     h, _ = fit(model, 'student' if teacher else 'train', [p for p in model.parameters() if p.requires_grad], t_['epochs'], student_loss,
-               ('seq',), loaders[:2], targets, cfg, dev, log, frozen=frozen)
+               select, loaders[:2], targets, cfg, dev, log, frozen=frozen)
     hist += h
     if freeze_teachers:
         model.set_drop(None)

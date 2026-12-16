@@ -8,6 +8,9 @@ without the sequence. Each arm is given every modality it was trained with at in
 missing are left out. Three more arms change the contrastive term of the main test: the three-way loss (`cube_struct_force`) and weaker teaching by structure
 and force (`cr_struct_force_w03`, `cr_struct_force_w01`: influence 0.3 and 0.1; 0 is `res_struct_force`, 1 is the main test). Two controls train with the
 force rows of every protein shuffled (`res_force_shuf`, `cr_struct_force_shuf`): a gain of a force arm that the shuffled twin also shows is not force.
+Four more arms, each one change of the residual-only arm or the main test, are compared when present: the gains learned on cross-fitted teacher scores
+(`res_struct_force_oof`, `cr_struct_force_oof`), the epoch picked on every input (`res_struct_force_selall`), and the graph networks given the amino-acid
+type of every residue (`res_struct_force_aa`, `struct_aa_only`, `force_aa_only`).
 
 Late fusion is the baseline with no joint training at all: the three single-input runs are blended as z = z_sequence + w_structure z_structure +
 w_force z_force (z = logit of the predicted probability), the weights fitted on the validation proteins only (two numbers). If the structure and force
@@ -58,6 +61,13 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         # the sequence
         'structure only': ('struct_only', 'structure'),
         'force only': ('force_only', 'force'),
+        # extensions: the gains learned on cross-fitted teacher scores, the epoch picked on every input, the graph networks given the amino-acid type
+        'seq+struct+force, residual, cross-fitted': ('res_struct_force_oof', 'sequence+structure+force'),
+        'seq+struct+force, contrastive+residual, cross-fitted': ('cr_struct_force_oof', 'sequence+structure+force'),
+        'seq+struct+force, residual, epoch picked on all inputs': ('res_struct_force_selall', 'sequence+structure+force'),
+        'seq+struct+force, residual, residue type': ('res_struct_force_aa', 'sequence+structure+force'),
+        'structure + residue type only': ('struct_aa_only', 'structure'),
+        'force + residue type only': ('force_aa_only', 'force'),
         # controls: trained with every protein's force rows in random order
         'seq+struct+force, contrastive+residual, force shuffled': ('cr_struct_force_shuf', 'sequence+structure+force'),
         'seq+force, residual, force shuffled': ('res_force_shuf', 'sequence+force')}
@@ -83,7 +93,14 @@ PAIRS = [*PRIMARY,
          (MAIN, 'structure only'), (MAIN, 'force only'), ('sequence', 'structure only'), ('sequence', 'force only'),
          (LATE_ALL, 'sequence'), ('late fusion seq+struct', 'sequence'), ('late fusion seq+force', 'sequence'), (MAIN, LATE_ALL),
          ('seq+struct+force, residual', LATE_ALL),
-         ('seq+force, residual', 'seq+force, residual, force shuffled'), (MAIN, 'seq+struct+force, contrastive+residual, force shuffled')]
+         ('seq+force, residual', 'seq+force, residual, force shuffled'), (MAIN, 'seq+struct+force, contrastive+residual, force shuffled'),
+         ('seq+struct+force, residual, cross-fitted', 'seq+struct+force, residual'), ('seq+struct+force, residual, cross-fitted', 'sequence'),
+         ('seq+struct+force, contrastive+residual, cross-fitted', MAIN), ('seq+struct+force, contrastive+residual, cross-fitted', 'sequence'),
+         ('seq+struct+force, residual, epoch picked on all inputs', 'seq+struct+force, residual'),
+         ('seq+struct+force, residual, epoch picked on all inputs', 'sequence'),
+         ('seq+struct+force, residual, residue type', 'seq+struct+force, residual'), ('seq+struct+force, residual, residue type', 'sequence'),
+         ('structure + residue type only', 'structure only'), ('force + residue type only', 'force only'),
+         ('structure + residue type only', 'sequence'), ('force + residue type only', 'sequence')]
 METRICS = ('fmax', 'fmax_valthr', 'aupr_micro')
 
 

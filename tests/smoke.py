@@ -308,7 +308,19 @@ def study_variants():
         c = next(c for n, c in zip(ARMS, cmds) if n == name)
         assert f'loss.influence={{struct: {w}, force: {w}}}' in c and 'loss.align=' not in c, f'{name}: only the teachers\' influence changes'
     assert all('loss.align=' not in c and 'loss.influence' not in c for n, c in zip(ARMS, cmds) if n not in ('cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01'))
-    print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, contrastive-only (gated head), one-input or sequence-only', flush=True)
+    ext = 'res_struct_force_oof,cr_struct_force_oof,res_struct_force_selall,res_struct_force_aa,struct_aa_only,force_aa_only'
+    r = subprocess.run([sys.executable, 'force_modality/run_study.py', '--table', 'unused.csv', '--tsv', 'unused.tsv', '--out', os.path.join(OUT, 'study_dry_ext'),
+                        '--seeds', '0', '--variants', 'seq_only', '--extra', ext, '--dry-run'], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    got = {c.split('/seed0/')[1].split(' ')[0]: c for c in r.stdout.splitlines() if c.startswith('$ ') and ' mp.py train ' in c}
+    assert list(got) == ['seq_only', *ext.split(',')], 'the extra variants follow the chosen ones'
+    for name, want in (('res_struct_force_oof', 'train.oof_folds=5'), ('cr_struct_force_oof', 'train.oof_folds=5'), ('res_struct_force_selall', 'train.select_on=all'),
+                       ('res_struct_force_aa', 'struct_encoder.residue_type=true'), ('struct_aa_only', 'struct_encoder.residue_type=true'),
+                       ('force_aa_only', 'force_encoder.residue_type=true')):
+        assert want in got[name], f'{name} must set {want}'
+    assert 'force_encoder.residue_type=true' in got['res_struct_force_aa'] and all('residue_type' not in got[n] for n in ('seq_only', 'res_struct_force_oof'))
+    assert 'loss.lambda_align=0' in got['res_struct_force_aa'] and 'loss.lambda_align=0' not in got['cr_struct_force_oof'], 'residue type is residual-only; the contrastive twin keeps the term'
+    print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, contrastive-only (gated head), one-input or sequence-only; extensions change one setting each', flush=True)
 
 
 def force_feature_selection():
@@ -390,7 +402,7 @@ def metric_and_study_consistency():
     assert abs(fmax(y, y * 0.9 + 0.01)[0] - 1.0) < 1e-9, 'a perfect prediction scores 1 even when some proteins have no label in the vocabulary'
     m = label_matrix(['GO:1;GO:2', '', 'GO:3;GO:0003674'], ['GO:1', 'GO:2', 'GO:3'])
     assert m.tolist() == [[1, 1, 0], [0, 0, 0], [0, 0, 1]], m
-    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS) | set(run_study.CONTROLS), 'every study variant and control is compared, and nothing else'
+    assert {v for v, _ in compare_arms.ARMS.values()} == set(run_study.ARMS) | set(run_study.CONTROLS) | set(run_study.EXTENSIONS), 'every study variant, control and extension is compared, and nothing else'
     known = {*compare_arms.ARMS, *compare_arms.LATE}
     assert compare_arms.PAIRS[:len(compare_arms.PRIMARY)] == compare_arms.PRIMARY and all(a in known and b in known for a, b in compare_arms.PAIRS)
     assert all(x in compare_arms.ARMS for v in compare_arms.LATE.values() for x in v), 'late fusion blends single-input arms'
@@ -494,6 +506,113 @@ def late_fusion_and_controls():
     print('  ok  late-fusion weights (planted 0.8 recovered, useless input 0); Holm; shuffle control; validation-threshold F1', flush=True)
 
 
+def aligner_matches_reference():
+    """The numpy Smith-Waterman (the grouping rule) against a plain triple-loop Gotoh implementation on random, mutated and X-containing pairs:
+    the same raw score every time, so the vectorised running-maximum gap is exact."""
+    from multipeptide import homology as H
+    rng = np.random.default_rng(3)
+
+    def naive(a, b):
+        neg, best = -10 ** 6, 0
+        n, m = len(a), len(b)
+        Hm, E, F = ([[0] * (m + 1) for _ in range(n + 1)], [[neg] * (m + 1) for _ in range(n + 1)], [[neg] * (m + 1) for _ in range(n + 1)])
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                s = H.BLOSUM62[a[i - 1], b[j - 1]] if a[i - 1] >= 0 and b[j - 1] >= 0 else -1
+                E[i][j] = max(E[i][j - 1] - H.EXT, Hm[i][j - 1] - H.OPEN - H.EXT)
+                F[i][j] = max(F[i - 1][j] - H.EXT, Hm[i - 1][j] - H.OPEN - H.EXT)
+                Hm[i][j] = max(0, Hm[i - 1][j - 1] + s, E[i][j], F[i][j])
+                best = max(best, Hm[i][j])
+        return best
+
+    def seq(n):
+        return ''.join(rng.choice(list(H.ORDER + 'X'), n))
+
+    def mutate(s, rate):
+        out = []
+        for c in s:
+            r = rng.random()
+            if r < rate * 0.7:
+                out.append(rng.choice(list(H.ORDER)))
+            elif r < rate * 0.85:
+                continue
+            else:
+                out.append(c)
+            if rng.random() < rate * 0.1:
+                out.append(rng.choice(list(H.ORDER)))
+        return ''.join(out)
+    pairs = [(seq(int(rng.integers(15, 70))), seq(int(rng.integers(15, 70)))) for _ in range(40)]
+    for _ in range(40):
+        a = seq(int(rng.integers(30, 80)))
+        pairs.append((a, mutate(a, float(rng.choice([0.1, 0.3, 0.5])))))
+    bad = [(a, b) for a, b in pairs if H.sw_score(H.encode(a), H.encode(b)) != naive(H.encode(a), H.encode(b))]
+    assert not bad, f'{len(bad)} of {len(pairs)} pairs differ from the reference alignment, e.g. {bad[0]}'
+    c = H.components(5, [(0, 1), (3, 4), (1, 2)])
+    assert c[0] == c[1] == c[2] and c[3] == c[4] and c[0] != c[3], 'components joins every chain of edges'
+    print(f'  ok  aligner: {len(pairs)} random and mutated pairs give the reference Gotoh score exactly', flush=True)
+
+
+def group_bootstrap():
+    """Relatives are not independent test cases: the group bootstrap of benchmark/score.py gives a wider interval than resampling proteins one by
+    one when every protein has copies, and the groups come from alignment (or the table's group column)."""
+    from benchmark.score import test_groups
+    from multipeptide.targets import bootstrap_ci
+    rng = np.random.default_rng(0)
+    a = ''.join(rng.choice(list('ACDEFGHIKLMNPQRSTVWY'), 120))
+    b = ''.join(rng.choice(list('ACDEFGHIKLMNPQRSTVWY'), 120))
+    table = pd.DataFrame(dict(protein_id=list('wxyz'), sequence=[a, a[:100] + 'AAA' + a[100:], b, b]))
+    g = test_groups(table, 40.0, None)
+    assert g[0] == g[1] and g[2] == g[3] and g[0] != g[2], f'groups from alignment: {g}'
+    assert list(test_groups(table.assign(group=['p', 'p', 'q', 'r']), 40.0, None)) == ['p', 'p', 'q', 'r'], "the table's group column wins"
+    assert test_groups(table.drop(columns='sequence'), 40.0, None) is None
+    n_g, copies, n_t = 12, 5, 10
+    y0 = (rng.random((n_g, n_t)) < 0.3).astype(np.float32)
+    p0 = np.clip(y0 * 0.25 + rng.random((n_g, n_t)) * 0.75, 0, 1)                     # a weak signal: the score varies from resample to resample
+    y, p = np.repeat(y0, copies, 0), np.repeat(p0, copies, 0)
+    by_group = bootstrap_ci('multilabel', y, p, np.repeat(np.arange(n_g), copies), 300)
+    by_protein = bootstrap_ci('multilabel', y, p, np.arange(len(y)), 300)
+    assert by_group[1] - by_group[0] > by_protein[1] - by_protein[0], (by_group, by_protein)
+    print(f'  ok  group bootstrap: relatives are grouped by alignment; with 5 copies of every protein the group interval is wider ({by_group[1] - by_group[0]:.3f} vs {by_protein[1] - by_protein[0]:.3f})', flush=True)
+
+
+def residue_type_and_cross_fitting():
+    """Residue type: the graph network reads the amino-acid type only when asked (struct_encoder.residue_type); cross-fitted teacher scores: in
+    training a batch's `oof` scores replace the frozen teacher's own expert scores, in evaluation they are ignored."""
+    import copy
+    import torch
+    from multipeptide.model import MultiPeptide
+    cfg, targets, batch = real_batch()
+    cfg['model']['head'] = 'residual'
+    assert batch['saa'].shape == batch['smask'].shape and (batch['saa'][batch['smask']] < 20).float().mean() > 0.95, 'residue types of the structure chain are in the batch'
+    typed_cfg = copy.deepcopy(cfg)
+    typed_cfg['struct_encoder']['residue_type'] = True
+    shifted = dict(batch, saa=torch.roll(batch['saa'], 1, 1))
+    with torch.no_grad():
+        torch.manual_seed(0)
+        plain = MultiPeptide(cfg, targets).eval()
+        torch.manual_seed(0)
+        typed = MultiPeptide(typed_cfg, targets).eval()
+        h = lambda m, b: m(b, use=('struct',))['h']['struct']
+        assert torch.allclose(h(plain, batch), h(plain, shifted)), 'without residue_type the structure network must not see the amino-acid types'
+        assert not torch.allclose(h(typed, batch), h(typed, shifted)), 'with residue_type the readout must depend on the types'
+    model, tn = plain, targets[0].name
+    ti, B, D = model.mods.index('struct'), batch['mask'].shape[0], sum(model.outs)
+    model.gate.data[:, ti] = 0.5
+    model.mod_drop = 0.0
+    oof = {'struct': torch.full((B, D), 3.0)}
+    model.train()
+    torch.manual_seed(1)
+    base = model(batch)
+    torch.manual_seed(1)
+    over = model(dict(batch, oof=oof))
+    expect = base['logits'][tn] + 0.5 * (3.0 - base['expert']['struct'][tn])
+    assert torch.allclose(over['logits'][tn], expect, atol=1e-4), 'in training the cross-fitted scores must replace the teacher\'s own'
+    model.eval()
+    with torch.no_grad():
+        assert torch.allclose(model(batch)['logits'][tn], model(dict(batch, oof=oof))['logits'][tn]), 'in evaluation the cross-fitted scores are ignored'
+    print('  ok  residue type: read only when asked; cross-fitting: scores replace the teacher\'s own in training and are ignored in evaluation', flush=True)
+
+
 def cache_writes_are_atomic():
     """Jobs that run in parallel share the cache folder. One job re-writing a force array while another loads it ended in an EOFError; the writer now
     moves a finished file into place, so a reader sees the old or the new file and never half of one. A real force array is re-written many times
@@ -551,6 +670,9 @@ if __name__ == '__main__':
     three_way_contrastive()
     grouping_and_folds()
     late_fusion_and_controls()
+    aligner_matches_reference()
+    group_bootstrap()
+    residue_type_and_cross_fitting()
     metric_and_study_consistency()
     cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
@@ -591,6 +713,20 @@ if __name__ == '__main__':
         ps = json.load(open(f))['results']['test']
         assert all(np.isfinite(v['score']) for k, v in ps.items() if not k.startswith('_')), ps
     show('A  train.solo=struct: structure network alone, scored without the sequence', so)
+
+    print('residue type, cross-fitted teacher scores, epoch picked on every input')
+    rt, out = train('A_residue_type', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.solo=struct', 'struct_encoder.residue_type=true'], stdin=subprocess.DEVNULL)
+    assert '[teacher:struct]' in out and '[student]' not in out, out[-1200:]
+    show('A  train.solo=struct with struct_encoder.residue_type', rt)
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_residue_type")}', 'struct_encoder.residue_type=true', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'residue_type gives the graph network the amino-acid sequence' in r.stderr, 'residue_type with the contrastive loss must stop the run\n' + r.stderr[-600:]
+    oo, out = train('A_oof', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'train.oof_folds=2',
+                                       'train.select_on=all'], stdin=subprocess.DEVNULL)
+    folds = [l for l in out.splitlines() if l.startswith('[cross-fit:struct] fold')]
+    gap = [l for l in out.splitlines() if l.startswith('[cross-fit:struct] score on the training proteins')]
+    assert len(folds) == 4 and len(gap) == 2 and out.count('teacher weights identical after phase B (frozen)') == 2, \
+        'per target (two models): two cross-fit folds, the in-sample / cross-fitted score and an unchanged teacher each\n' + out[-1500:]
+    show('A  train.oof_folds=2, train.select_on=all (residual head)', oo)
 
     print('residual head')
     rr, out = train('A_residual', T2, sets=['model.head=residual', 'loss.gain_l1=0.001'], stdin=subprocess.DEVNULL)
@@ -633,6 +769,12 @@ if __name__ == '__main__':
         joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
         assert joint and 'loss.align=cube' in joint[0] and "'struct': 0.3" in joint[0], 'three-way contrastive with influence 0.3: phase J must say so\n' + out[-1500:]
         show('F  sequence + structure + force, three-way contrastive (cube), influence 0.3, residual head', f5)
+        f6, out = train('F_oof_aa', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]', 'structure.as_modality=true',
+                                                 'train.joint_epochs=0', 'loss.lambda_align=0', 'train.oof_folds=2', 'struct_encoder.residue_type=true',
+                                                 'force_encoder.residue_type=true'], csv=sub, stdin=subprocess.DEVNULL)
+        gaps = [l for l in out.splitlines() if l.startswith('[cross-fit:') and 'score on the training proteins' in l]
+        assert len(gaps) == 2 and 'teacher weights identical after phase B (frozen)' in out, 'both teachers are cross-fitted\n' + out[-1500:]
+        show('F  sequence + structure + force, residual only, cross-fitted teachers, residue type', f6)
         os.remove(link)                                                     # the deployed sequence path must not need the force table
         predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
         r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)

@@ -46,11 +46,13 @@ struct_encoder:
   cutoff: 10.0
   rbf: 16
   max_dist: 20.0
+  residue_type: false        # true = the residue's amino-acid type is an input too (embedding). The network then reads the sequence of the structure's chain, so it is no longer an independent view: needs loss.lambda_align=0 (residual head only)
 
 force_encoder:               # size of the force-fingerprint teacher/student (per-residue array groups; same message passing as struct_encoder). Scaled to match struct.
   dim: 256
   layers: 8
   heads: 8
+  residue_type: false        # as for struct_encoder: the amino-acid type is an input; residual head only
 
 forces:                      # per-residue force fingerprints (normalize_features.py output of force-fingerprint-analysis) as a modality named `force`
   tsv: null                  # path to normalized-features.tsv (also --force-tsv); `system` column = the table's protein id
@@ -93,6 +95,8 @@ train:
   solo: null                 # struct | force: train that modality's network alone (phase A only), scored without the sequence: a single-input baseline run. null = the normal run
   teacher_epochs: 30         # max epochs of each teacher's own phase (early stopping on its own validation score)
   joint_epochs: 30           # Phase J (only when a non-seq teacher is listed): all modalities co-adapt under the contrastive loss (loss.align) before the teachers are frozen
+  oof_folds: 0               # K >= 2: the residual gains are learned on cross-fitted teacher scores of the training proteins (K extra teachers per modality, each scoring the fold it did not train on); 0 = the frozen teachers' own scores
+  select_on: seq             # the validation path that picks the best epoch of the final phase: seq = the deployed sequence-only path | all = every input the model has
   teacher_dropout: 0.5       # chance a teacher is hidden from the prediction head, so the teacher-free path that is deployed is trained too
   epochs: 100
   batch_size: 32

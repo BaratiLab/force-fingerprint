@@ -11,8 +11,10 @@ Terms a method does not predict score 0, proteins it does not predict are left o
 
 Labels: terms seen at least --min-count times among the table's training proteins, GO roots removed.
 Metrics: protein-centric Fmax (CAFA style; precision averaged over proteins with at least one prediction above the
-threshold) and AUPR over all protein-term pairs (micro) and averaged over terms (macro), with 95% bootstrap intervals over
-test proteins.
+threshold) and AUPR over all protein-term pairs (micro) and averaged over terms (macro), with 95% bootstrap intervals. The bootstrap
+resamples groups of related test proteins, not single proteins: relatives are not independent test cases, so resampling them one by one makes the
+interval too narrow. The groups are the table's `group` column when it has one; otherwise proteins whose local alignment reaches --group-bits
+(the rule that keeps relatives within one split, multipeptide/homology.py) are grouped.
 """
 import argparse
 import os
@@ -23,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from multipeptide.homology import components, related_pairs  # noqa: E402
 from multipeptide.targets import bootstrap_ci, metrics  # noqa: E402
 
 ROOTS = {'GO:0003674', 'GO:0008150', 'GO:0005575'}
@@ -46,6 +49,16 @@ def label_matrix(cells, terms):
             if t in index:
                 y[r, index[t]] = 1
     return y
+
+
+def test_groups(test, bits, cache_dir):
+    """Group label per row of the test table (see the module docstring), or None when the table gives neither a group nor a sequence."""
+    if 'group' in test.columns and (test.group != '').all():
+        return test.group.to_numpy()
+    if 'sequence' in test.columns:
+        seqs = test.sequence.str.upper().tolist()
+        return np.array(components(len(seqs), related_pairs(seqs, bits, cache_dir)))
+    return None
 
 
 def read_predictions(path, terms):
@@ -80,6 +93,8 @@ def main():
     ap.add_argument('--pred', action='append', default=[], metavar='NAME=FILE')
     ap.add_argument('--min-count', type=int, default=10, help='keep terms seen at least this often in the training proteins')
     ap.add_argument('--n-boot', type=int, default=1000)
+    ap.add_argument('--group-bits', type=float, default=40.0, help='bootstrap groups: test proteins whose alignment reaches this many bits are resampled together')
+    ap.add_argument('--cache-dir', default='cache', help='where the alignment scores are cached')
     ap.add_argument('--out', help='write <out>.csv and <out>.md')
     args = ap.parse_args()
 
@@ -110,12 +125,18 @@ def main():
     if len(ids) < 50:
         print(f'WARNING: only {len(ids)} test proteins - scores and intervals are very noisy; read them as a rough indication only.')
     y, ids = y[has_label], np.array(ids)[has_label]
+    groups = test_groups(test[has_label], args.group_bits, args.cache_dir)
+    if groups is None:
+        print('WARNING: the table has no group or sequence column: the bootstrap resamples single proteins, so its intervals are too narrow when relatives are present.')
+        groups = np.arange(len(ids))
+    else:
+        print(f'bootstrap over {len(set(groups.tolist()))} groups of related test proteins ({len(ids)} proteins)')
 
     rows = []
     for name, preds in methods.items():
         p = np.stack([preds[i] for i in ids])
         m = metrics('multilabel', y, p)
-        ci = bootstrap_ci('multilabel', y, p, np.arange(len(ids)), n_boot=args.n_boot)
+        ci = bootstrap_ci('multilabel', y, p, groups, n_boot=args.n_boot)
         rows.append(dict(method=name, n_proteins=len(ids), n_terms=len(terms), fmax=m['fmax'],
                          fmax_ci_low=ci[0] if ci else np.nan, fmax_ci_high=ci[1] if ci else np.nan,
                          aupr_micro=m['aupr_micro'], aupr_macro=m['aupr_macro']))

@@ -11,12 +11,13 @@ from . import atomic
 from .columns import clean_seq, detect
 from .features import encode_tabular, fit_array, fit_tabular, load_array, resolve_path
 from .fetch import Resolver
-from .homology import related_pairs
+from .homology import N_AA, ORDER, components, related_pairs
 from . import forces as forces_mod
 from .plm import seq_key
 from .targets import Target, _clean, infer_kind
 
 VALID_AA = set('ACDEFGHIKLMNPQRSTVWYXBZUO')
+AA_INDEX = {a: i for i, a in enumerate(ORDER)}
 
 
 # ----------------------------------------------------------------------------- table
@@ -118,27 +119,16 @@ def assign_groups(recs, method='align', bits=40.0, cache_dir=None, thr=GROUP_KME
             r['group'] = r['user_group']
         return recs
     assert method in ('align', 'kmer'), f"data.group_method must be 'align' or 'kmer', got {method!r}"
-    n = len(recs)
-    parent = list(range(n))
-
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]; a = parent[a]
-        return a
-
-    seen = {}
+    edges, seen = [], {}
     for i, r in enumerate(recs):
-        keys = []
         if r['struct'] and r['struct']['source'] in ('pdb', 'pdb_search'):
-            keys.append(r['struct']['accession'].split('.')[0])
-        for k in keys:
+            k = r['struct']['accession'].split('.')[0]
             if k in seen:
-                parent[find(i)] = find(seen[k])
+                edges.append((i, seen[k]))
             else:
                 seen[k] = i
     if method == 'align':
-        for i, j, _ in related_pairs([r['seq'] for r in recs], bits, cache_dir):
-            parent[find(i)] = find(j)
+        edges += [(i, j) for i, j, _ in related_pairs([r['seq'] for r in recs], bits, cache_dir)]
     else:
         km = [_kmers(r['seq']) for r in recs]
         inv = {}
@@ -146,15 +136,13 @@ def assign_groups(recs, method='align', bits=40.0, cache_dir=None, thr=GROUP_KME
             for k in ks:
                 inv.setdefault(k, []).append(i)
         for i, ks in enumerate(km):
-            for j, c in Counter(j for k in ks for j in inv[k] if j > i).items():
-                if c / max(1, min(len(ks), len(km[j]))) >= thr:
-                    parent[find(i)] = find(j)
-    for i, r in enumerate(recs):
-        r['group'] = f'g{find(i)}'
+            edges += [(i, j) for j, c in Counter(j for k in ks for j in inv[k] if j > i).items() if c / max(1, min(len(ks), len(km[j]))) >= thr]
+    for r, root in zip(recs, components(len(recs), edges)):
+        r['group'] = f'g{root}'
     return recs
 
 
-def _greedy(groups, targets, rng):
+def balance_groups(groups, targets, rng):
     """Whole groups (largest first, ties shuffled) go to the bucket furthest below its target size -> bucket index per group."""
     order = sorted(range(len(groups)), key=lambda i: (-len(groups[i]), rng.random()))
     cnt, tgt, where = np.zeros(len(targets)), np.asarray(targets, dtype=float), {}
@@ -183,16 +171,16 @@ def assign_split(recs, split_col_values, fractions, seed, folds=1, fold=0):
     groups = list(by_group.values())
     n = len(recs)
     if folds <= 1:
-        where = _greedy(groups, np.array(fractions) * n, np.random.default_rng(seed))
+        where = balance_groups(groups, np.array(fractions) * n, np.random.default_rng(seed))
         names = ('train', 'valid', 'test')
         for i, g in enumerate(groups):
             for r in g:
                 r['split'] = names[where[i]]
         return recs
-    in_fold = _greedy(groups, [n / folds] * folds, np.random.default_rng(seed))       # the same K folds for every `fold`
+    in_fold = balance_groups(groups, [n / folds] * folds, np.random.default_rng(seed))       # the same K folds for every `fold`
     rest = [i for i in range(len(groups)) if in_fold[i] != fold]
     n_valid = fractions[1] * n
-    sub = _greedy([groups[i] for i in rest], [n - n / folds - n_valid, n_valid], np.random.default_rng(seed + 1 + fold))
+    sub = balance_groups([groups[i] for i in rest], [n - n / folds - n_valid, n_valid], np.random.default_rng(seed + 1 + fold))
     for i, g in enumerate(groups):
         name = 'test' if in_fold[i] == fold else ('train', 'valid')[sub[rest.index(i)]]
         for r in g:
@@ -257,9 +245,11 @@ def make_records(df, seqs, structs, cols, d):
     recs = []
     for i, r in df.iterrows():
         h = structs[i]
+        assert h is None or len(h['seq']) == len(h['xyz']), f"{r[cols['id']]}: the structure's sequence and coordinates differ in length"
         recs.append(dict(row=i, id=r[cols['id']], seq=seqs[i],
                          struct=None if h is None else dict(source=h['source'], accession=h['accession'], plddt=h.get('plddt')),
                          sxyz=None if h is None else torch.from_numpy(h['xyz']),
+                         saa=None if h is None else torch.tensor([AA_INDEX.get(c, len(ORDER)) for c in h['seq']]),    # residue types of the structure's chain
                          user_group=r[cols['group']] if cols['group'] else '',
                          ipr=[x for x in r[cols['interpro']].split(d['delimiter']) if x] if cols['interpro'] else []))
     return assign_groups(recs, d.get('group_method', 'align'), d.get('group_bits', 40.0), d.get('cache_dir'))
@@ -332,9 +322,10 @@ def domain_vocab(recs, min_count):
 
 
 class ProteinSet(Dataset):
-    def __init__(self, recs, split, plm=None, train=False, coord_noise=0.0, dom_vocab=None, fstates=()):
+    """oof: {modality: {protein id: expert logits}} of cross-fitted teacher scores (train.oof_folds); a batch then carries them as `oof`."""
+    def __init__(self, recs, split, plm=None, train=False, coord_noise=0.0, dom_vocab=None, fstates=(), oof=None):
         self.recs = [r for r in recs if split is None or r['split'] == split]
-        self.plm, self.train, self.noise, self.fstates = plm, train, coord_noise, {st['name']: st for st in fstates}
+        self.plm, self.train, self.noise, self.fstates, self.oof = plm, train, coord_noise, {st['name']: st for st in fstates}, oof or {}
         self.dix = {x: i for i, x in enumerate(dom_vocab)} if dom_vocab else None
 
     def __len__(self):
@@ -345,7 +336,7 @@ class ProteinSet(Dataset):
         sx = r['sxyz']
         if sx is not None and self.train and self.noise > 0:
             sx = sx + self.noise * torch.randn_like(sx)
-        it = dict(id=r['id'], group=r['group'], n=len(r['seq']), sxyz=sx, y=r.get('y', {}), m=r.get('m', {}), feat={})
+        it = dict(id=r['id'], group=r['group'], n=len(r['seq']), sxyz=sx, saa=r.get('saa'), y=r.get('y', {}), m=r.get('m', {}), feat={})
         if self.dix is not None:                               # multi-hot InterPro vector (all zeros for a protein with no known domain)
             v = torch.zeros(len(self.dix))
             for x in r['ipr']:
@@ -354,6 +345,7 @@ class ProteinSet(Dataset):
             it['domain'] = v
         if self.plm is not None:
             it['plm'] = self.plm[seq_key(r['seq'])]
+        it['oof'] = {k: v[r['id']] for k, v in self.oof.items()}
         for name, st in self.fstates.items():
             if st['kind'] == 'tabular':
                 it['feat'][name] = r['feat'].get(name)
@@ -370,12 +362,14 @@ def collate(items, targets=(), fstates=(), pad_to=64):
     Ls = up(max([len(it['sxyz']) for it in items if it['sxyz'] is not None] or [1]))
     out = dict(ids=[it['id'] for it in items], groups=[it['group'] for it in items],
                mask=torch.zeros(B, L, dtype=torch.bool),
-               sxyz=torch.zeros(B, Ls, 3), smask=torch.zeros(B, Ls, dtype=torch.bool),
+               sxyz=torch.zeros(B, Ls, 3), smask=torch.zeros(B, Ls, dtype=torch.bool), saa=torch.full((B, Ls), N_AA - 1, dtype=torch.long),
                has_struct=torch.zeros(B, dtype=torch.bool), feat={}, has={})
     if 'plm' in items[0]:
         out['plm'] = torch.zeros(B, L, items[0]['plm'].shape[-1])
     if 'domain' in items[0]:
         out['domain'] = torch.stack([it['domain'] for it in items])
+    for k in items[0]['oof']:
+        out.setdefault('oof', {})[k] = torch.as_tensor(np.stack([it['oof'][k] for it in items]), dtype=torch.float32)
     out['y'] = {t.name: torch.stack([it['y'].get(t.name, torch.zeros(max(t.dim, 1))) for it in items]) for t in targets}
     out['m'] = {t.name: torch.tensor([it['m'].get(t.name, False) for it in items]) for t in targets}
     for st in fstates:
@@ -400,7 +394,7 @@ def collate(items, targets=(), fstates=(), pad_to=64):
         else:
             m = len(sx)
             out['has_struct'][b] = True
-            out['sxyz'][b, :m], out['smask'][b, :m] = sx, True
+            out['sxyz'][b, :m], out['smask'][b, :m], out['saa'][b, :m] = sx, True, it['saa']
         for st in fstates:
             f = it['feat'].get(st['name'])
             if f is None:

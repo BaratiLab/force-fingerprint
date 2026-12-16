@@ -18,6 +18,7 @@ import numpy as np
 from . import atomic
 
 ORDER = 'ARNDCQEGHILKMFPSTWYV'
+N_AA = len(ORDER) + 1                   # the 20 amino acids and one index for any other letter (embeddings of residue types)
 _B62 = """
  4 -1 -2 -2  0 -1 -1  0 -2 -1 -1 -1 -1 -2 -1  1  0 -3 -2  0
 -1  5  0 -2 -3  1  0 -2  0 -3 -2  2 -1 -3 -2 -1 -1 -3 -2 -3
@@ -127,3 +128,18 @@ def related_pairs(seqs, min_bits, cache_dir=None, workers=None):
             atomic.write(path, lambda f: np.savez_compressed(f, i=ii, j=jj, bits=bb))
     keep = bb >= min_bits
     return list(zip(ii[keep].tolist(), jj[keep].tolist(), bb[keep].tolist()))
+
+
+def components(n, edges):
+    """Connected components of a graph on n nodes -> one root index per node: nodes joined by any chain of edges (i, j, ...) share a root."""
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for e in edges:
+        parent[find(e[0])] = find(e[1])
+    return [find(i) for i in range(n)]

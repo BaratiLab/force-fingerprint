@@ -38,17 +38,24 @@ The open question is the opposite direction (smaller, regularised) and longer tr
 | E | Grouped K-fold cross-validation (`data.folds`, `data.fold`; `run_study.py --folds`, `FOLDS` in `run_study.sh`); `compare_arms.py --runs` pools the folds | `data.py`, `run_study.py`, `run_study.sh`, `compare_arms.py` | implemented; unit test (every protein tested once, groups whole); a 2-fold smoke-scale study ran end to end |
 | F | Training-time shuffled-force control (`forces.shuffle=residues`) and arms `res_force_shuf`, `cr_struct_force_shuf` | `forces.py`, `run_study.py`, `compare_arms.py` | implemented; unit and real-table tests; `res_force_shuf` ran in the smoke-scale study |
 | G | Holm-adjusted bootstrap p-values (primary and exploratory tables separately) | `compare_arms.py` | implemented; unit test |
-| not done | Residue-type input for the graph networks: it makes the sequence-structure contrastive task trivial (all inputs see the residue), so it only fits a residual-only arm | | decision for the PI |
-| not done | Out-of-fold teacher scores in phase B: step B gives validated weights without k teacher trainings | | |
+| H | Residue-type input for the graph networks (`struct_encoder.residue_type`, `force_encoder.residue_type`, off by default). The pipeline stops a run that combines it with the contrastive loss, where it would make the alignment trivial. Variants `res_struct_force_aa`, `struct_aa_only`, `force_aa_only` | `data.py`, `model.py`, `pipeline.py`, `run_study.py`, `compare_arms.py`, `config.yaml` | implemented; unit test (read only when asked), demo-data and real-force-row runs |
+| I | Cross-fitted teacher scores in phase B (`train.oof_folds=K`): each teacher is also trained on K-1 of K group-respecting folds of the training proteins and scores the fold it did not see; the gains are learned on those. The log prints the in-sample and the cross-fitted score of each teacher on the training proteins. Variants `res_struct_force_oof`, `cr_struct_force_oof` | `pipeline.py`, `data.py`, `model.py`, `run_study.py`, `compare_arms.py` | implemented; unit test (scores replace the teacher's own in training, ignored in evaluation), demo-data and real-force-row runs |
+| J | Epoch picked on every input (`train.select_on=all`): the gains are validated by selection. Variant `res_struct_force_selall` | `pipeline.py`, `run_study.py`, `compare_arms.py` | implemented; demo-data run |
+| K | Group bootstrap in `benchmark/score.py` (it resampled single proteins): the test proteins are grouped by the table's `group` column or by alignment (`--group-bits`) | `benchmark/score.py`, `homology.py` | implemented; unit test (the group interval is wider when proteins have copies) |
+| L | The aligner against a reference: a triple-loop Gotoh implementation gives the same score on 80 random and mutated pairs. One union-find (`homology.components`) serves the split and the bootstrap groups | `tests/smoke.py`, `homology.py`, `data.py` | implemented; the groups of the 512 force proteins are unchanged by the refactor |
+
+Remaining limits (none can be fixed by code alone): the teachers' size and length are decided by the sweep, which needs the GPU; the aligner is
+not BLAST or MMseqs2 (a `group` column overrides it); 512 proteins cannot be made larger.
 
 ## Out of scope
 The earlier DPFunc comparison and the slides' earlier numbers; no result of the proposed steps exists yet.
 
 ## Verification
 - Cheap, on the Mac: `FORCE_TSV=... .venv/bin/python tests/smoke.py`; pyflakes; the comparison re-run on the saved smoke-scale study.
-- Heavy, on the GPU machine: the teacher sweep (A), then `FOLDS=5 SEEDS="0 1 2" bash force_modality/run_study.sh` with the sizes the sweep picks; add `--variants` with the two shuffled-force controls if a force arm shows a gain.
+- Heavy, on the GPU machine: the teacher sweep (A), then `FOLDS=5 SEEDS="0 1 2" bash force_modality/run_study.sh` with the sizes the sweep picks; `EXTRA="res_force_shuf,cr_struct_force_shuf"` adds the shuffled-force controls if a force arm shows a gain, and `EXTRA="res_struct_force_oof,cr_struct_force_oof,res_struct_force_selall,res_struct_force_aa,struct_aa_only,force_aa_only"` the extensions (H to J).
 
 ## Open questions
 - Keep `data.group_method: align` as the default? It removes the leakage found in the audit but changes the vocabulary (92 to 78 functions), so no earlier number can be compared with a rerun.
 - Run the teacher sweep (A) first, then fix the teacher size for every arm, or keep 256 x 8 for continuity with the earlier runs?
 - 3 or 5 seeds, and 5 folds (five times the training)?
+- Which extensions to run (H to J)? Each is one extra training per seed and fold; the cross-fitted ones also train five more teachers per input.

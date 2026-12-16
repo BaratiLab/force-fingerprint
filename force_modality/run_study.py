@@ -20,7 +20,13 @@ Models (every one trained with the sizes of config.yaml; the graph networks of s
               seq_only          sequence only                  (removes structure and force)
               struct_only       structure only                 trained alone on the labels, scored without the sequence (single-input baseline)
               force_only        force only                     the same for the force network
-  optional    res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only (--variants)
+  optional    (--variants; compared by compare_arms.py when present)
+              res_struct_force_oof | cr_struct_force_oof   the residual-only arm and the main test with the gains learned on cross-fitted teacher scores
+                                                           (train.oof_folds=5: each teacher also trained on 4/5 of the training proteins to score the other 1/5)
+              res_struct_force_selall   residual-only arm whose epoch is picked on every input (train.select_on=all), so the gains are validated
+              res_struct_force_aa | struct_aa_only | force_aa_only   the graph networks also see the amino-acid type of every residue (residual-only)
+              res_force_shuf | cr_struct_force_shuf   controls: every protein's force rows in random order
+              res_force_stiffness | res_force_coupling | res_force_chi   sequence + one force channel group, residual only
 "Contrastive" = phase J plus the alignment term in phase B (train.joint_epochs, loss.lambda_align of config.yaml): the inputs are aligned in one
 embedding space, every pair of the inputs present (3 pairs for three inputs). "Residual" = model.head=residual: logit = E_seq + sum g_m E_m.
 In the other variants a teacher is first trained alone on the targets and then frozen (residual-only), or trained alone and then co-adapted in
@@ -72,6 +78,7 @@ NO_CONTRASTIVE = ['train.joint_epochs=0', 'loss.lambda_align=0']
 STRUCT = ['train.teachers=[struct]', 'structure.as_modality=true']
 FORCE = ['train.teachers=[force]', 'structure.as_modality=false']              # coordinates still load: they are the force array's residue graph
 BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
+AA = ['struct_encoder.residue_type=true', 'force_encoder.residue_type=true']   # residual-only: the graph networks then read the sequence of the structure's chain
 
 # name -> (structure flag of `mp.py train`, uses the force table, extra --set, contrastive)
 VARIANTS = {
@@ -90,6 +97,13 @@ VARIANTS = {
     'force_only':          ('on', True, [*FORCE, 'train.solo=force'], False),
     'cr_struct_force_shuf': ('on', True, [*BOTH, 'forces.shuffle=residues'], True),      # control: the force rows of every protein are put in random order (the residue
     'res_force_shuf':      ('on', True, [*FORCE, 'forces.shuffle=residues'], False),     # correspondence is destroyed, the protein's force statistics are kept)
+    # extensions (--variants): each changes one thing of a residual-only or main-test arm
+    'res_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], False),            # the gains are learned on cross-fitted teacher scores of the training proteins
+    'cr_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], True),              # the same for the main test
+    'res_struct_force_selall': ('on', True, [*BOTH, 'train.select_on=all'], False),       # the epoch is picked on every input, so the gains are validated
+    'res_struct_force_aa': ('on', True, [*BOTH, *AA], False),                             # both graph networks also see the residue's amino-acid type
+    'struct_aa_only':      ('on', False, [*STRUCT, 'train.solo=struct', 'struct_encoder.residue_type=true'], False),
+    'force_aa_only':       ('on', True, [*FORCE, 'train.solo=force', 'force_encoder.residue_type=true'], False),
     'res_force_stiffness': ('on', True, [*FORCE, 'forces.groups=[stiffness]'], False),
     'res_force_coupling':  ('on', True, [*FORCE, 'forces.groups=[coupling]'], False),
     'res_force_chi':       ('on', True, [*FORCE, 'forces.groups=[chi]'], False),
@@ -112,6 +126,7 @@ MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
 ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
 CONTROLS = ['cr_struct_force_shuf', 'res_force_shuf']      # shuffled-force controls: add them (--variants) when a force arm shows a gain; compared when present
+EXTENSIONS = ['res_struct_force_oof', 'cr_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 
@@ -144,6 +159,7 @@ def main():
     ap.add_argument('--cache-dir', default='cache', help='embeddings, structures and force arrays; shared between studies so nothing is downloaded twice')
     ap.add_argument('--min-count', type=int, default=10)
     ap.add_argument('--variants', default=DEFAULT_VARIANTS, help=f'comma-separated, from {list(VARIANTS)}; default: the main test and its ablations')
+    ap.add_argument('--extra', default='', help=f'comma-separated variants added to --variants (controls and extensions, e.g. {",".join(CONTROLS[:1] + EXTENSIONS[:1])})')
     ap.add_argument('--sweep', action='store_true', help='train only the teacher sweep (single-input networks of other sizes and lengths), then read it with teacher_sweep.py')
     ap.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2], help='training seeds; the split is fixed (data.split_seed) so every seed has the same test proteins')
     ap.add_argument('--folds', type=int, default=1, help='K > 1: K-fold cross-validation over groups (every protein is a test protein once); one study folder per fold, pooled by compare_arms.py')
@@ -152,7 +168,7 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
     out, py, dry = os.path.abspath(a.out), sys.executable, a.dry_run
-    names = [v for v in (','.join(SWEEP) if a.sweep else a.variants).split(',') if v]
+    names = list(dict.fromkeys(v for v in ((','.join(SWEEP) if a.sweep else a.variants) + ',' + a.extra).split(',') if v))
     unknown = [n for n in names if n not in VARIANTS]
     assert not unknown, f'unknown variants {unknown}; choose from {list(VARIANTS)}'
     os.makedirs(out, exist_ok=True)

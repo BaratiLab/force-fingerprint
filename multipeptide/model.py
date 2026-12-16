@@ -4,6 +4,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .homology import N_AA
+
 
 def view_mask(mask, p, training):
     """Random residue dropout used as a data-augmentation 'view' (training only; always keeps >= 1 residue)."""
@@ -171,11 +173,14 @@ class StructEncoder(nn.Module):
     """Residue contact graph (CA-CA < cutoff) -> invariant geometric GNN -> pooled readout (domain-guided when a domain embedding is given).
     Residue features are geometry only (distances, sequence offsets, backbone angles/torsions): the branch cannot see residue identity, so
     sequence<->structure alignment is a genuine cross-modal task and the structure may come from any source. The only non-geometric input
-    is an optional InterPro-domain guide of the pooling (off by default: structure.domains=false → naive GNN)."""
+    is an optional InterPro-domain guide of the pooling (off by default: structure.domains=false → naive GNN). With struct_encoder.residue_type the
+    residue's amino-acid type is added too (an embedding): the branch then also reads the sequence of the structure's chain, so it is no longer an
+    independent view of the protein and the contrastive loss must be off (the pipeline checks)."""
     def __init__(self, g, dropout, guide_dim=None, view_drop=0.0, ckpt=False):
         super().__init__()
         self.view_drop, self.ckpt = view_drop, ckpt
         dim = g['dim']
+        self.aa = nn.Embedding(N_AA, dim) if g.get('residue_type') else None
         self.geo = nn.Linear(4, dim)
         self.node0 = nn.Parameter(torch.zeros(dim))
         self.edges = EdgeBuilder(g['k_neighbors'], g.get('cutoff', 10.0), g['rbf'], g['max_dist'])
@@ -187,6 +192,8 @@ class StructEncoder(nn.Module):
         xyz, mask = batch['sxyz'], view_mask(batch['smask'], self.view_drop, self.training)
         e, nbr, nmask = self.edges(xyz, mask)
         h = self.geo(ca_geometry(xyz, batch['smask'])) + self.node0
+        if self.aa is not None:
+            h = h + self.aa(batch['saa'])
         h = run_layers(self.layers, h, (e, nbr, nmask), self.ckpt)
         return self.pool(self.norm(h), mask, guide=guide)
 
@@ -205,9 +212,10 @@ class ArrayEncoder(nn.Module):
     """Per-residue values from files (indexed on the structure's residues) -> readout. Values are embedded, refined by a GNN on the structure's
     contact graph (+ typed edges to the strongest `pair` partners when given), then pooled with the optional residue `prior`;
     an optional protein-level `vec` is added to the readout. Which keys exist is decided by the data, not by the code."""
-    def __init__(self, st, dim, g, dropout=0.1, layers=2, heads=4, k_pair=8, ckpt=False):
+    def __init__(self, st, dim, g, dropout=0.1, layers=2, heads=4, k_pair=8, ckpt=False, residue_type=False):
         super().__init__()
         self.ckpt = ckpt
+        self.aa = nn.Embedding(N_AA, dim) if residue_type else None            # force_encoder.residue_type: the residue's amino-acid type, as for the structure network
         self.inp = nn.Sequential(nn.Linear(st['dim'] + 1, dim), nn.GELU(), nn.Linear(dim, dim))
         self.edges = EdgeBuilder(g['k_neighbors'], g.get('cutoff', 10.0), g['rbf'], g['max_dist'], kc=k_pair if st['has_pair'] else 0)
         self.layers = nn.ModuleList(GeoLayer(dim, self.edges.edge_dim, heads, dropout) for _ in range(layers))
@@ -218,6 +226,8 @@ class ArrayEncoder(nn.Module):
     def forward(self, f, batch):
         mask = batch['smask']
         h = self.inp(torch.cat([f['x'], f['xmask'].unsqueeze(-1).float()], -1))
+        if self.aa is not None:
+            h = h + self.aa(batch['saa'])
         e, nbr, nmask = self.edges(batch['sxyz'], mask, f.get('pair'))
         h = run_layers(self.layers, h, (e, nbr, nmask), self.ckpt)
         m = mask & f['xmask']
@@ -279,7 +289,7 @@ class MultiPeptide(nn.Module):
             else:
                 dims[name] = fe.get('dim', fdim)
                 self.enc[name] = ArrayEncoder(st, dims[name], g, m['head_dropout'], layers=fe.get('layers', 2), heads=fe.get('heads', 4),
-                                              ckpt=tr.get('grad_checkpoint', False))
+                                              ckpt=tr.get('grad_checkpoint', False), residue_type=bool(fe.get('residue_type')))
         self.mods = tuple(dims)
         self.dims = dims
         self.proj = nn.ModuleDict({k: Projection(d, m['proj_dim'], m['head_dropout']) for k, d in dims.items()})
@@ -381,6 +391,8 @@ class MultiPeptide(nn.Module):
         hn = [self.pre_norm[k](h[k]) if k in h else torch.zeros(B, self.dims[k], device=keep.device) for k in self.mods]
         ex = torch.stack([self.expert[k](hn[i]) if k in h else torch.zeros(B, sum(self.outs), device=keep.device)
                           for i, k in enumerate(self.mods)], 1)                                      # [B,M,D]
+        if self.training and 'oof' in batch:                  # cross-fitted teacher scores replace the frozen teacher's own (in-sample) scores of training proteins
+            ex = torch.stack([batch['oof'][k] if k in batch['oof'] else ex[:, i] for i, k in enumerate(self.mods)], 1)
         w = self.expert_weights(keep)
         if self.residual:
             logit = (w.transpose(1, 2) * ex).sum(1)          # E_seq + sum_m gain[logit,m] * E_m (no interaction MLP)
