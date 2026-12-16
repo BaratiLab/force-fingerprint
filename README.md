@@ -159,7 +159,7 @@ and `_alignment` (how well sequence and structure agree in the shared space, inc
   (B) the sequence side and the heads are trained on the task, with the contrastive term, and with the teachers randomly hidden from the head, so the sequence-only path that is deployed is trained too. Model selection always uses the sequence-only validation score.
 * **Prediction heads:** every modality has its own expert head. `model.head: residual` (default) predicts `E_seq + sum_m gain[term, m] * E_m`, with every gain starting at 0, so training starts from the sequence model and there is no interaction network.
   `model.head: gated` uses per-target softmax gates over the modalities a protein has plus a zero-initialised interaction term. Both keep a gradient flowing to every encoder through the expert losses.
-* **Force fingerprints** (`--force-tsv normalized-features.tsv`): per-residue MD force channels become a third modality with the same graph network on the structure's contact graph; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+* **Force fingerprints** (`--force-tsv normalized-features.tsv`): the 20 per-residue MD force features listed in `forces.features` (plus 3 missing-value flags) become a third modality with the same graph network on the structure's contact graph; see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## 9. Demo results (a code check - not representative of real use)
 

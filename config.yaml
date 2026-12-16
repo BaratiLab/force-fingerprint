@@ -51,7 +51,12 @@ force_encoder:               # size of the force-fingerprint teacher/student (pe
 forces:                      # per-residue force fingerprints (normalize_features.py output of force-fingerprint-analysis) as a modality named `force`
   tsv: null                  # path to normalized-features.tsv (also --force-tsv); `system` column = the table's protein id
   suffix: _z                 # which columns are channels: class-normalised <feature>_z (or '' for the raw columns)
-  groups: null               # null = all; or a list of: stiffness, coupling, facf, chi, kurtosis, slow, motion   (virial_* are consistency checks, never channels)
+  # The force channels: these 20 feature columns (names without the suffix) plus a missing-value flag for chi1_stiffness, chi2_stiffness and stiff_axis_cb_cos.
+  # Pruned from the 39 candidate features for redundancy (R^2 from the other kept features) and split-half stability. null = every feature column.
+  features: [stiff_axis_cb_cos, stiffness_ratio, coupling_partners, coupling_betweenness, stiff_perp, coupling_long_frac, stiff_mode_participation,
+            chi1_stiffness, chi1_kurtosis, chi1_circstd, chi2_stiffness, chi2_kurtosis, chi2_circstd,
+            facf_lobe, facf_int_par, facf_lobe_t_par, facf_t0_perp, facf_lobe_t_perp, slow_participation, slow_mean_force]
+  groups: null               # null = all of the features above; or keep only these groups: stiffness, coupling, facf, chi, kurtosis, slow, motion   (virial_* are never channels)
   min_coverage: 0.6          # fraction of the structure residues that must get force values (the simulated systems are often truncated at the tails)
   modality: true             # false = use the force data only to choose the proteins (control run on exactly the same proteins, no force input)
   require: true              # train/evaluate only on proteins that have force data (the rest are dropped from the run)
@@ -72,6 +77,8 @@ model:
 
 loss:                         # L = L_task + lambda_align * L_align
   lambda_align: 1.0           # 0 = no contrastive term
+  align: pairs                # the contrastive term: pairs = InfoNCE per pair of inputs; cube = three-way InfoNCE per triple of inputs (needs three inputs, else pairs); both = the mean of the two
+  influence: {}               # per-input weight of that term, e.g. {struct: 0.3, force: 0.3}; a term is scaled by the product of the weights of its inputs; missing = 1, 0 = that input does not teach
   lambda_expert: 0.5          # weight of the per-modality auxiliary (expert) losses
   gain_l1: 0.0                # residual head only: L1 penalty on the gains g (shrinks modalities that do not help; try 1e-3 .. 1e-2)
   control_lr: 1.0e-2          # learning rate of the contrastive temperature and the modality gates (they need a larger step than the encoders to move)
@@ -80,7 +87,7 @@ train:
   teachers: [struct]         # which non-seq modalities get expert warmup then freeze. Typical: [struct] | [force] | [struct,force]. seq may be listed but is never frozen
   solo: null                 # struct | force: train that modality's network alone (phase A only), scored without the sequence: a single-input baseline run. null = the normal run
   teacher_epochs: 30         # max epochs of each teacher's own phase (early stopping on its own validation score)
-  joint_epochs: 30           # Phase J (only when a non-seq teacher is listed): all modalities co-adapt with full pairwise InfoNCE before the teachers are frozen
+  joint_epochs: 30           # Phase J (only when a non-seq teacher is listed): all modalities co-adapt under the contrastive loss (loss.align) before the teachers are frozen
   teacher_dropout: 0.5       # chance a teacher is hidden from the prediction head, so the teacher-free path that is deployed is trained too
   epochs: 100
   batch_size: 32

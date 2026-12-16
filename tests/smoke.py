@@ -158,7 +158,9 @@ def force_alignment():
         return
     from multipeptide import forces
     from multipeptide.structure import load_chains
-    data, names = forces.load(dict(tsv=FORCE_TSV, suffix='_z', groups=None))
+    fc = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))['forces']
+    data, names = forces.load(dict(tsv=FORCE_TSV, suffix=fc['suffix'], groups=fc['groups'], features=fc['features']))
+    assert names == [f + fc['suffix'] for f in fc['features']] + [f + '_missing' for f in forces.FLAG_SOURCES], 'the table gives exactly the configured features plus the flags'
     df = pd.read_csv(FORCE_TABLE, dtype=str).fillna('')
     df = df[(df.structure_file != '') & df.structure_file.map(os.path.exists)]
     flags = [i for i, n in enumerate(names) if n.endswith('_missing')]
@@ -248,7 +250,9 @@ def joint_align_all_pairs():
         assert float(align_loss(out, groups)) > 0, 'seq-struct pair must contribute'
         assert float(align_loss(model(batch, use=('seq',)), groups)) == 0, 'one modality has no pair'
     cfg['features'] = [dict(name='force', file_column='__force_file')]
-    fstates = [dict(name='force', kind='array', dim=46, D=46, has_pair=False, vec_dim=0)]            # the state of the real force group (46 channels)
+    from multipeptide import forces
+    n_force = len(cfg['forces']['features']) + len(forces.FLAG_SOURCES)                              # channels of the real force group: the configured features plus the flags
+    fstates = [dict(name='force', kind='array', dim=n_force, D=n_force, has_pair=False, vec_dim=0)]
     model = MultiPeptide(cfg, targets, fstates=fstates)
     cfg['train']['teachers'] = ['seq', 'struct', 'force']
     assert pick_teachers(cfg, model) == ['seq', 'struct', 'force']
@@ -298,7 +302,76 @@ def study_variants():
         head = 'gated' if name in CONTRASTIVE_ONLY else 'residual'
         assert f'model.head={head}' in cmd and f'model.head={"residual" if head == "gated" else "gated"}' not in cmd, f'{name}: head must be {head}'
     assert 'train.teachers=[struct,force]' in cmds[0] and 'loss.lambda_align=0' not in cmds[0], 'main test: both teachers, contrastive on'
+    cube = next(c for n, c in zip(ARMS, cmds) if n == 'cube_struct_force')
+    assert 'loss.align=cube' in cube and 'loss.influence' not in cube, 'the cube arm changes only the contrastive loss'
+    for name, w in (('cr_struct_force_w03', '0.3'), ('cr_struct_force_w01', '0.1')):
+        c = next(c for n, c in zip(ARMS, cmds) if n == name)
+        assert f'loss.influence={{struct: {w}, force: {w}}}' in c and 'loss.align=' not in c, f'{name}: only the teachers\' influence changes'
+    assert all('loss.align=' not in c and 'loss.influence' not in c for n, c in zip(ARMS, cmds) if n not in ('cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01'))
     print('  ok  study: main test = struct+force with contrastive + residual; ablations are residual-only, contrastive-only (gated head), one-input or sequence-only', flush=True)
+
+
+def force_feature_selection():
+    """forces.features picks the channels (in the listed order); groups narrow them further; an unknown feature is an error."""
+    from multipeptide import forces
+    cols = ['system', 'resname', 'virial_ratio_z', 'stiff_perp_z', 'chi1_mean_z', 'chi1_mean_z_z', 'chi1_kurtosis_z', 'facf_lobe_z', 'coupling_partners_z']
+    assert forces.channel_names(cols) == [c for c in cols if c.endswith('_z') and not c.startswith('virial_')], 'no list: every feature column'
+    assert forces.channel_names(cols, features=['facf_lobe', 'stiff_perp']) == ['facf_lobe_z', 'stiff_perp_z'], 'the listed features, in the listed order'
+    assert forces.channel_names(cols, groups=['chi'], features=['facf_lobe', 'chi1_kurtosis']) == ['chi1_kurtosis_z'], 'groups narrow the list'
+    try:
+        forces.channel_names(cols, features=['nope'])
+    except AssertionError as e:
+        assert 'nope_z' in str(e)
+    else:
+        raise AssertionError('an unknown feature must be an error')
+    cfg = yaml.safe_load(open(os.path.join(ROOT, 'config.yaml')))['forces']
+    assert len(cfg['features']) == len(set(cfg['features'])) == 20 and not set(cfg['features']) & {'chi1_mean_z', 'chi2_mean_z'}
+    print('  ok  force features: the listed columns in order, groups narrow them, an unknown name is an error; config lists 20 distinct features', flush=True)
+
+
+def three_way_contrastive():
+    """The cube loss and the influence weights, on synthetic unit vectors."""
+    import math
+    import torch
+    import torch.nn.functional as F
+    from multipeptide.losses import align_loss, cube_nce, info_nce
+    torch.manual_seed(0)
+    n, d = 8, 16
+    unit = lambda: F.normalize(torch.randn(n, d), dim=1)
+    za, zb, zc = unit(), unit(), unit()
+    gid = torch.arange(n)
+    scale = torch.tensor(1.0)
+    assert abs(float(cube_nce(za, zb, zc, scale, gid)) - math.log(n * n)) < 0.35, 'unrelated inputs: about log(N^2)'
+    assert float(cube_nce(za, za, za, torch.tensor(30.0), gid)) < 0.05, 'identical inputs: the identity cube is found'
+    assert float(cube_nce(za, za, torch.roll(za, 1, 0), torch.tensor(30.0), gid)) > 1.0, 'two matched inputs and a wrong third are penalised'
+    twin = za.clone()
+    twin[1] = za[0]                                                          # proteins 0 and 1 are the same vector
+    same = torch.tensor([0, 0, 2, 3, 4, 5, 6, 7])
+    assert float(cube_nce(twin, twin, twin, torch.tensor(30.0), gid)) > 0.2, 'two identical proteins confuse the loss when they are negatives'
+    assert float(cube_nce(twin, twin, twin, torch.tensor(30.0), same)) < 0.05, 'close homologs are not negatives of each other'
+    out = dict(z=dict(seq=za, struct=zb, force=zc), avail={m: torch.ones(n, dtype=torch.bool) for m in ('seq', 'struct', 'force')}, scale=scale)
+    pairs, cube = align_loss(out, gid, 'pairs'), align_loss(out, gid, 'cube')
+    assert torch.allclose(align_loss(out, gid), pairs), 'pairs is the default'
+    assert torch.allclose(align_loss(out, gid, 'both'), (pairs + cube) / 2)
+    assert torch.allclose(cube, cube_nce(za, zb, zc, scale, gid))
+    two = dict(z=dict(seq=za, struct=zb), avail={m: torch.ones(n, dtype=torch.bool) for m in ('seq', 'struct')}, scale=scale)
+    assert torch.allclose(align_loss(two, gid, 'cube'), align_loss(two, gid, 'pairs')), 'fewer than three inputs: the pairs are used'
+    off = {'struct': 0.0, 'force': 0.0}
+    assert all(float(align_loss(out, gid, m, off)) == 0.0 for m in ('pairs', 'cube', 'both')), 'influence 0 switches the teaching off'
+    half = align_loss(out, gid, 'pairs', {'struct': 0.5})
+    ss, sf, tf = (info_nce(a, b, scale, gid) for a, b in ((za, zb), (za, zc), (zb, zc)))
+    assert torch.allclose(half, (0.5 * ss + sf + 0.5 * tf) / 3), 'a pair is weighted by the product of its inputs\' weights'
+    missing = dict(out, avail=dict(out['avail'], force=torch.tensor([False] + [True] * (n - 1))))
+    assert torch.allclose(align_loss(missing, gid, 'cube'), cube_nce(za[1:], zb[1:], zc[1:], scale, gid[1:])), 'a protein without an input is left out'
+    try:
+        align_loss(out, gid, 'triples')
+    except AssertionError as e:
+        assert 'pairs, cube or both' in str(e)
+    else:
+        raise AssertionError('an unknown loss.align must be an error')
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_influence")}', 'loss.influence={nope: 1}', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'loss.influence names inputs this run does not have' in r.stderr, 'an input the run does not have in loss.influence must stop it\n' + r.stderr[-600:]
+    print('  ok  contrastive: the cube loss finds the identity cube, masks homologs and missing inputs; influence weights scale the terms; bad settings stop the run', flush=True)
 
 
 def cache_writes_are_atomic():
@@ -354,6 +427,8 @@ if __name__ == '__main__':
     joint_align_all_pairs()
     force_table_rows()
     study_variants()
+    force_feature_selection()
+    three_way_contrastive()
     cache_writes_are_atomic()
     r = mp('inspect', '--csv', CSV, '--features', 'plddt=af_plddt')
     assert r.returncode == 0 and 'af_plddt' not in r.stdout.split('=>')[-1] and 'is_catalytic' in r.stdout, r.stdout[-800:]
@@ -429,6 +504,12 @@ if __name__ == '__main__':
         joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
         assert joint and all(m in joint[0] for m in ('seq', 'struct', 'force')), 'contrastive-only: phase J must align seq, struct and force\n' + out[-1500:]
         show('F  sequence + structure + force, contrastive (3 pairs), gated head (no residual head)', f4)
+        f5, out = train('F_cube', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]',
+                                               'structure.as_modality=true', 'loss.lambda_align=1.0', 'train.joint_epochs=1', 'loss.align=cube',
+                                               'loss.influence={struct: 0.3, force: 0.3}'], csv=sub, stdin=subprocess.DEVNULL)
+        joint = [l for l in out.splitlines() if l.startswith('[joint] aligning modalities')]
+        assert joint and 'loss.align=cube' in joint[0] and "'struct': 0.3" in joint[0], 'three-way contrastive with influence 0.3: phase J must say so\n' + out[-1500:]
+        show('F  sequence + structure + force, three-way contrastive (cube), influence 0.3, residual head', f5)
         os.remove(link)                                                     # the deployed sequence path must not need the force table
         predict('F  predict, sequence only, no force table present', fo, sub, False, 'sequence-only')
         r = mp('predict', '--run', fo, '--csv', sub, '--out', os.path.join(OUT, 'F_force_pred.csv'), '--structure', 'on', '--force-tsv', FORCE_TSV)

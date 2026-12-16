@@ -242,8 +242,8 @@ class Projection(nn.Module):
 class MultiPeptide(nn.Module):
     """Modalities: seq | struct | any feature groups (tabular columns / array files).  Each modality m gives a readout h_m.
 
-    Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities (a frozen teacher's
-                        projection head stays trainable, see pipeline.train_model).
+    Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities, or a three-way InfoNCE per triple
+                        (loss.align; a frozen teacher's projection head stays trainable, see pipeline.train_model).
     Prediction        : every modality has an expert head E_m, supervised on its own (auxiliary loss) so every encoder receives gradient even when
                         another modality already fits the training set. Two ways to combine them (model.head):
                         gated    : logits = MLP_int(h) + sum_m w_m * E_m, w_m a per-target softmax over the available modalities; MLP_int is

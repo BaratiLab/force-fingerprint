@@ -6,7 +6,7 @@ protein id of your table), `resname`, and many feature columns plus their class-
 For each protein the rows are aligned (sequence alignment of the MD residue names) to the C-alpha residues of the structure the model uses,
 because every per-residue array is indexed on the structure. Structure residues with no MD residue (the simulated systems are often truncated
 at the tails) are NaN = masked, never filled. NaN feature values (dihedrals that are not defined, rare residue classes) become 0 and the
-three chi / side-chain-axis columns also get a missing-value flag channel. A protein whose structure is covered less than `forces.min_coverage`
+three chi / side-chain-axis columns also get a missing-value flag channel. `forces.features` lists the feature columns used as channels (the rest of the table is ignored). A protein whose structure is covered less than `forces.min_coverage`
 gets no force input. Arrays are written to <cache_dir>/forces/ and read by the normal per-residue array path (features.py)."""
 import difflib
 import hashlib
@@ -27,9 +27,16 @@ FLAG_SOURCES = ('chi1_stiffness', 'chi2_stiffness', 'stiff_axis_cb_cos')
 _CACHE = {}
 
 
-def channel_names(columns, suffix='_z', groups=None):
-    base = [c for c in columns if c.endswith(suffix) and c not in ID_COLS] if suffix else \
-        [c for c in columns if c not in ID_COLS and not c.endswith('_z') and c != 'res_class']
+def channel_names(columns, suffix='_z', groups=None, features=None):
+    """The channel columns of the force table: the listed `features` (names without the suffix) when given, else every feature column;
+    `groups` then keeps only those channel groups."""
+    if features:
+        missing = [f + suffix for f in features if f + suffix not in columns]
+        assert not missing, f'forces.features: not columns of the force table: {missing}'
+        base = [f + suffix for f in features]
+    else:
+        base = [c for c in columns if c.endswith(suffix) and c not in ID_COLS] if suffix else \
+            [c for c in columns if c not in ID_COLS and not c.endswith('_z') and c != 'res_class']
     base = [c for c in base if not c.startswith('virial_')]
     if groups:
         bad = [g for g in groups if g not in GROUPS]
@@ -42,12 +49,12 @@ def channel_names(columns, suffix='_z', groups=None):
 
 def load(fc):
     """-> ({system: (resnames list, matrix [n, D+3] float32)}, channel names). Cached per file and settings."""
-    key = (os.path.abspath(fc['tsv']), fc.get('suffix', '_z'), tuple(fc.get('groups') or ()))
+    key = (os.path.abspath(fc['tsv']), fc.get('suffix', '_z'), tuple(fc.get('groups') or ()), tuple(fc.get('features') or ()))
     if key in _CACHE:
         return _CACHE[key]
     head = pd.read_csv(fc['tsv'], sep='\t', nrows=0).columns
     sfx = fc.get('suffix', '_z')
-    chans = channel_names(list(head), sfx, fc.get('groups'))
+    chans = channel_names(list(head), sfx, fc.get('groups'), fc.get('features'))
     flag_cols = [c + sfx for c in FLAG_SOURCES if c + sfx in head]
     f = pd.read_csv(fc['tsv'], sep='\t', keep_default_na=False, na_values=['nan'], usecols=['system', 'resname', *chans, *flag_cols])
     out = {}

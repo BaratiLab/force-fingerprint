@@ -218,19 +218,19 @@ def fit_teacher(model, tk, loaders, targets, cfg, dev, log, freeze=True):
 
 
 def fit_joint(model, loaders, targets, cfg, dev, log):
-    """Phase J: all modalities trainable; expert loss on every modality + full pairwise InfoNCE into one joint space.
+    """Phase J: all modalities trainable; expert loss on every modality + the contrastive loss (loss.align) into one joint space.
     Early-stops on the sequence-only validation path (the eventual deploy path)."""
     t_, l_ = cfg['train'], cfg['loss']
     epochs = int(t_.get('joint_epochs', 0) or 0)
     if epochs <= 0 or l_.get('lambda_align', 0) <= 0:
         return []
     params = [p for p in model.parameters() if p.requires_grad]
-    log(f'[joint] aligning modalities {list(model.mods)} for up to {epochs} epochs (full pairwise InfoNCE)')
+    log(f'[joint] aligning modalities {list(model.mods)} for up to {epochs} epochs (InfoNCE, loss.align={l_["align"]}, influence {l_["influence"] or "1 for every input"})')
 
     def loss_fn(m_, bd, gid):
         out = m_(bd)
         lu = expert_loss(out, bd, targets)
-        la = align_loss(out, gid)
+        la = align_loss(out, gid, l_['align'], l_['influence'])
         loss = l_['lambda_expert'] * lu + l_['lambda_align'] * la
         return loss, [0.0, la.item(), lu.item()]
 
@@ -320,9 +320,9 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     """Three-phase multi-teacher training when train.teachers is set:
 
       A) expert warmup per listed teacher modality (seq included when listed);
-      J) joint alignment (only with a non-seq teacher): all modalities co-adapt with full pairwise InfoNCE;
+      J) joint alignment (only with a non-seq teacher): all modalities co-adapt under the contrastive loss (loss.align);
       freeze) struct/force (never seq) encoder/norm/expert locked; their projection heads stay trainable;
-      B) deploy-path training: task + full pairwise align + student experts; model selection on seq-only.
+      B) deploy-path training: task + contrastive align + student experts; model selection on seq-only.
 
     Seq is always part of the deploy path even when listed as a teacher. Without teachers: a single phase."""
     t_, l_ = cfg['train'], cfg['loss']
@@ -339,6 +339,8 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         log('[structure] as_modality=false: coords loaded for force/geometry only; no structure encoder')
     loaders = make_loaders(recs, plm, dv, fstates, targets, t_)
     model = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
+    bad = sorted(set(l_['influence']) - set(model.mods))
+    assert not bad, f'loss.influence names inputs this run does not have: {bad} (have {list(model.mods)})'
     solo = t_.get('solo')
     if solo:
         return train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log)
@@ -376,13 +378,13 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     if freeze_teachers:
         model.set_drop(drop)
 
-    # ---- phase B: distill into the seq deploy path with full pairwise joint alignment
+    # ---- phase B: distill into the seq deploy path under the contrastive loss (loss.align, loss.influence)
     gain_l1 = l_.get('gain_l1', 0.0) if model.residual else 0.0
 
     def student_loss(m_, bd, gid):
         out = m_(bd)
         lt = task_loss(out, bd, targets)
-        la = align_loss(out, gid) if l_['lambda_align'] > 0 else lt * 0
+        la = align_loss(out, gid, l_['align'], l_['influence']) if l_['lambda_align'] > 0 else lt * 0
         lu = expert_loss(out, bd, targets, only=student)
         loss = lt + l_['lambda_expert'] * lu + l_['lambda_align'] * la
         if gain_l1 > 0:

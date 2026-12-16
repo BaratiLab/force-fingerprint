@@ -3,7 +3,8 @@
 Main test: sequence+structure+force with contrastive alignment and the residual head together (`cr_struct_force`). The other arms are its ablations:
 remove the contrastive term (`res_struct_force`), remove the residual head (`con_struct_force`: contrastive alignment with the gated head), remove force (`cr_struct`), remove structure (`cr_force`), remove both (`seq_only`), plus the
 residual-only two-input arms (`res_struct`, `res_force`), and the structure-only and force-only models (`struct_only`, `force_only`): single-input baselines next to `seq_only`, each trained alone on the labels and scored without the sequence. Each arm is given every modality it was trained with at inference (the inputs come from
-analyze_modalities.py). Arms whose runs are missing are left out.
+analyze_modalities.py). Arms whose runs are missing are left out. Three more arms change the contrastive term of the main test: the three-way loss (`cube_struct_force`) and
+weaker teaching by structure and force (`cr_struct_force_w03`, `cr_struct_force_w01`: influence 0.3 and 0.1; 0 is `res_struct_force`, 1 is the main test).
 
 For every pair of arms and every training seed the test proteins are resampled with replacement (by sequence-similarity group, as the
 split was made), both arms are scored on the same resample, and the difference of the metric is recorded: a paired bootstrap. The
@@ -30,6 +31,9 @@ from multipeptide.targets import metrics  # noqa: E402
 ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+structure+force'),
         'seq+struct+force, residual': ('res_struct_force', 'sequence+structure+force'),
         'seq+struct+force, contrastive': ('con_struct_force', 'sequence+structure+force'),
+        'seq+struct+force, cube+residual': ('cube_struct_force', 'sequence+structure+force'),
+        'seq+struct+force, contrastive 0.3+residual': ('cr_struct_force_w03', 'sequence+structure+force'),
+        'seq+struct+force, contrastive 0.1+residual': ('cr_struct_force_w01', 'sequence+structure+force'),
         'seq+struct, contrastive+residual': ('cr_struct', 'sequence+structure'),
         'seq+force, contrastive+residual': ('cr_force', 'sequence+force'),
         'seq+struct, residual': ('res_struct', 'sequence+structure'),
@@ -48,6 +52,9 @@ PAIRS = [(MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
          ('seq+struct, contrastive+residual', 'seq+struct, residual'), ('seq+force, contrastive+residual', 'seq+force, residual'),
          ('seq+struct+force, residual', 'seq+struct, residual'), ('seq+struct+force, residual', 'sequence'),
          ('seq+force, residual', 'sequence'), ('seq+struct, residual', 'sequence'),
+         ('seq+struct+force, cube+residual', MAIN), ('seq+struct+force, cube+residual', 'sequence'),
+         ('seq+struct+force, contrastive 0.3+residual', MAIN), ('seq+struct+force, contrastive 0.3+residual', 'sequence'),
+         ('seq+struct+force, contrastive 0.1+residual', MAIN), ('seq+struct+force, contrastive 0.1+residual', 'sequence'),
          (MAIN, 'structure only'), (MAIN, 'force only'), ('sequence', 'structure only'), ('sequence', 'force only')]
 METRICS = ('fmax', 'aupr_micro')
 

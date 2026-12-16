@@ -10,6 +10,8 @@ ablation of it (remove contrastive, remove the residual head, remove force, remo
 Models (every one trained with the sizes of config.yaml; the graph networks of structure and force are 256 wide, 8 layers)
   main        cr_struct_force   sequence + structure + force   contrastive (all 3 pairs) + residual head
   ablations   res_struct_force  sequence + structure + force   residual head only            (removes the contrastive term)
+              cube_struct_force sequence + structure + force   three-way contrastive (loss.align=cube) + residual head   (replaces the 3 pair terms by one three-way term)
+              cr_struct_force_w03 | _w01   the main test with loss.influence 0.3 | 0.1 on structure and force (res_struct_force is 0, the main test 1)
               con_struct_force  sequence + structure + force   contrastive (all 3 pairs), gated head, no residual head   (removes the residual head)
               cr_struct         sequence + structure           contrastive + residual         (removes force)
               cr_force          sequence + force               contrastive + residual         (removes structure)
@@ -42,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -75,6 +78,9 @@ BOTH = ['train.teachers=[struct,force]', 'structure.as_modality=true']
 VARIANTS = {
     'cr_struct_force':     ('on', True, BOTH, True),                           # MAIN TEST
     'res_struct_force':    ('on', True, BOTH, False),
+    'cube_struct_force':   ('on', True, [*BOTH, 'loss.align=cube'], True),     # the main test with the three-way contrastive loss instead of three pair terms
+    'cr_struct_force_w03': ('on', True, [*BOTH, 'loss.influence={struct: 0.3, force: 0.3}'], True),   # the main test with the teachers teaching at 0.3 / 0.1 of full strength;
+    'cr_struct_force_w01': ('on', True, [*BOTH, 'loss.influence={struct: 0.1, force: 0.1}'], True),   # 0 is res_struct_force, 1 is the main test
     'con_struct_force':    ('on', True, BOTH, True),                           # contrastive without the residual head
     'cr_struct':           ('on', False, STRUCT, True),
     'cr_force':            ('on', True, FORCE, True),
@@ -90,7 +96,7 @@ VARIANTS = {
 
 MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
-ARMS = ['cr_struct_force', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
+ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force', 'seq_only', 'struct_only', 'force_only']    # compared by compare_arms.py, main test first
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 
@@ -110,7 +116,7 @@ def check_contrastive_on(names, overrides):
 
 
 def run(cmd, dry):
-    print('$', ' '.join(cmd), flush=True)
+    print('$', shlex.join(cmd), flush=True)
     if not dry:
         subprocess.run(cmd, cwd=ROOT, check=True)
 
