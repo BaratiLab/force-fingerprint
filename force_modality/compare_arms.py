@@ -37,8 +37,10 @@ protein is a test protein once and the intervals are narrower. The GO terms are 
 
 What is compared. The aim is to make the sequence model better, so the first question is TEACHING: is the sequence-only prediction of a model trained with
 structure and force better than that of a model trained without them? Every arm trained with extra inputs is therefore also scored as it is deployed, with
-the sequence alone (`[deployed: sequence only]`), and the two primary comparisons are of that kind: the main test deployed against `seq_only`, and against
-the same model trained with structure only (what force adds to the teaching). The second question is FUSION: does having the inputs at inference help?
+the sequence alone (`[deployed: sequence only]`), and the three primary comparisons are of that kind: the main test deployed against `seq_only`, against
+the same model trained with structure only (what force adds to the teaching), and the sequence-only student distilled from cross-fitted sequence + structure
++ force models against the student distilled from sequence-only models (`kd_struct_force` against `kd_seq`: the same training, so the difference is what
+structure and force taught, net of what distillation does by itself). The second question is FUSION: does having the inputs at inference help?
 Those are the all-inputs rows against `seq_only`; the residual head acts only there, since its gain terms are zero when the inputs are absent. They are
 exploratory. A third table says whether the contrastive alignment itself works: the cross-modal retrieval of the contrastive arms on their test proteins,
 read from the training runs, next to chance and next to the length-only baseline.
@@ -73,6 +75,14 @@ ARMS = {'seq+struct+force, contrastive+residual': ('cr_struct_force', 'sequence+
         'seq+struct, residual': ('res_struct', 'sequence+structure'),
         'seq+force, residual': ('res_force', 'sequence+force'),
         'sequence': ('seq_only', 'sequence'),
+        'sequence, pooled encoder': ('seq_only_pooled', 'sequence'),
+        # distillation from privileged inputs (train.kd_folds): sequence-only students taught by cross-fitted models with more inputs, and the control
+        # taught by sequence-only models
+        'student of seq+struct+force': ('kd_struct_force', 'sequence'),
+        'student of sequence': ('kd_seq', 'sequence'),
+        'student of seq+struct+force, contrastive+residual': ('kd_cr_struct_force', 'sequence'),
+        'student of seq+struct': ('kd_struct', 'sequence'),
+        'student of seq+force': ('kd_force', 'sequence'),
         # the single-input baselines next to the sequence model: runs of their own (train.solo), trained alone on the labels and scored without
         # the sequence
         'structure only': ('struct_only', 'structure'),
@@ -115,10 +125,11 @@ LATE = {'late fusion seq+struct': ('sequence', 'structure only'),
         'late fusion seq+force': ('sequence', 'force only'),
         'late fusion seq+struct+force': ('sequence', 'structure only', 'force only')}
 LATE_ALL = 'late fusion seq+struct+force'
-# The two primary comparisons are fixed in advance and are about teaching: the main test, deployed with the sequence alone, against the sequence-only
-# model, and against the same model trained with structure only (what force adds). Every other pair is exploratory (fusion at inference, ablations, baselines,
-# controls): many intervals are drawn at 95%, so one of them may exclude zero by chance alone (see p_holm).
-PRIMARY = [(MAIN + D, 'sequence'), (MAIN + D, 'seq+struct, contrastive+residual' + D)]
+# The three primary comparisons are fixed in advance and are about teaching: the main test, deployed with the sequence alone, against the sequence-only
+# model and against the same model trained with structure only (what force adds); and the student distilled from sequence + structure + force against the
+# student distilled from the sequence alone (what structure and force teach, net of distillation itself). Every other pair is exploratory (fusion at
+# inference, ablations, baselines, controls): many intervals are drawn at 95%, so one of them may exclude zero by chance alone (see p_holm).
+PRIMARY = [(MAIN + D, 'sequence'), (MAIN + D, 'seq+struct, contrastive+residual' + D), ('student of seq+struct+force', 'student of sequence')]
 TEACHING = [(MAIN + D, 'seq+struct+force, residual' + D), ('seq+struct+force, residual' + D, 'sequence'),
             ('seq+struct, contrastive+residual' + D, 'sequence'), ('seq+force, contrastive+residual' + D, 'sequence'),
             ('seq+struct, contrastive+residual' + D, 'seq+struct, residual' + D), ('seq+force, contrastive+residual' + D, 'seq+force, residual' + D),
@@ -131,7 +142,12 @@ TEACHING = [(MAIN + D, 'seq+struct+force, residual' + D), ('seq+struct+force, re
             ('seq+struct+force, contrastive+distillation+residual' + D, 'sequence'), ('seq+struct+force, contrastive+distillation+residual' + D, MAIN + D),
             ('seq+struct, distillation+residual' + D, 'sequence'), ('seq+struct, distillation+residual' + D, 'seq+struct, residual' + D),
             ('seq+force, distillation+residual' + D, 'sequence'), ('seq+force, distillation+residual' + D, 'seq+force, residual' + D),
-            ('seq+struct+force, distillation+residual, cross-fitted' + D, 'seq+struct+force, distillation+residual' + D)]
+            ('seq+struct+force, distillation+residual, cross-fitted' + D, 'seq+struct+force, distillation+residual' + D),
+            # distillation from privileged inputs: against the sequence model, and against the student of sequence-only teachers (what structure and force taught)
+            ('student of seq+struct+force', 'sequence'), ('student of sequence', 'sequence'),
+            ('student of seq+struct+force, contrastive+residual', 'student of sequence'), ('student of seq+struct+force, contrastive+residual', 'student of seq+struct+force'),
+            ('student of seq+struct', 'student of sequence'), ('student of seq+force', 'student of sequence'), ('student of seq+struct+force', 'student of seq+struct'),
+            ('student of seq+struct+force', MAIN + D)]
 PAIRS = [*PRIMARY, *TEACHING, (MAIN, 'seq+struct, contrastive+residual'), (MAIN, 'sequence'),
          (MAIN, 'seq+struct+force, residual'), (MAIN, 'seq+struct+force, contrastive'), (MAIN, 'seq+force, contrastive+residual'),
          ('seq+struct+force, contrastive', 'seq+struct+force, residual'), ('seq+struct+force, contrastive', 'sequence'),
@@ -149,7 +165,7 @@ PAIRS = [*PRIMARY, *TEACHING, (MAIN, 'seq+struct, contrastive+residual'), (MAIN,
          ('seq+force, residual', 'seq+length+composition, residual'), ('seq+length+composition, residual', 'sequence'),
          ('seq+struct+force, residual, graph networks', 'seq+struct+force, residual'), ('seq+struct+force, contrastive+residual, graph networks', MAIN),
          ('seq+struct+force, residual, graph networks', 'sequence'),
-         ('sequence', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2 + length+composition'),
+         ('sequence', 'probe: ESM-2'), ('sequence, pooled encoder', 'sequence'), ('sequence, pooled encoder', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2'), ('probe: ESM-2 + force', 'probe: ESM-2 + length+composition'),
          ('probe: ESM-2 + length+composition', 'probe: ESM-2'), ('probe: force', 'probe: length+composition'), (MAIN, 'probe: ESM-2 + force'),
          ('seq+struct+force, residual, cross-fitted', 'seq+struct+force, residual'), ('seq+struct+force, residual, cross-fitted', 'sequence'),
          ('seq+struct+force, contrastive+residual, cross-fitted', MAIN), ('seq+struct+force, contrastive+residual, cross-fitted', 'sequence'),

@@ -97,7 +97,7 @@ def fit_array(spec, df, train_mask, base_dirs):
     vals = [_read(p)['X'] for p, tr in zip(paths, train_mask) if p and tr]
     v = np.concatenate(vals) if vals else np.zeros((1, D))
     v = v[np.isfinite(v).all(1)]
-    return dict(kind='array', name=spec['name'], file_column=col, D=D, dim=D, has_pair='pair' in z,
+    return dict(kind='array', name=spec['name'], file_column=col, D=D, dim=D, has_pair='pair' in z, missing_flags=spec.get('missing_flags') or [],
                 vec_dim=int(z['vec'].size) if 'vec' in z else 0,
                 mean=v.mean(0).astype(np.float32), std=(v.std(0) + 1e-6).astype(np.float32))
 

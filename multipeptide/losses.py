@@ -68,6 +68,13 @@ def distill_loss(out, targets, temp=1.0):
     return torch.stack(ls).mean() if ls else out['scale'] * 0
 
 
+def soft_target_loss(out, teacher, targets, temp=1.0):
+    """Distillation from another model (train.kd_folds): the prediction of every target must match the teacher's logits `teacher` [B, sum of the outputs],
+    in the targets' order, at temperature `temp`."""
+    ls = [t.distill(out['logits'][t.name], lg, temp) for t, lg in zip(targets, torch.split(teacher, [max(t.dim, 1) for t in targets], -1))]
+    return torch.stack(ls).mean() if ls else out['scale'] * 0
+
+
 def task_loss(out, batch, targets):
     """Mean over the targets that have labelled rows in the batch (missing labels are masked, not imputed)."""
     ls = [l for t in targets if (l := t.loss(out['logits'][t.name], batch['y'][t.name], batch['m'][t.name])) is not None]

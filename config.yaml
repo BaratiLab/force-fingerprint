@@ -31,11 +31,12 @@ structure:
   min_plddt: 70.0                # AlphaFold/ESMFold models whose mean pLDDT is below this are ignored (that protein then uses the sequence model only); 0 = no filter
   min_coverage: 0.8              # fraction of your sequence a structure must explain
 
-seq_encoder:                 # frozen ESM-2 residue embeddings -> small transformer
+seq_encoder:                 # frozen ESM-2 residue embeddings -> small transformer (kind: transformer) or their mean over the residues -> small MLP (kind: pooled)
+  kind: transformer
   plm_model: facebook/esm2_t12_35M_UR50D
   plm_dim: 480
   dim: 256
-  layers: 2
+  layers: 2                  # transformer only
   heads: 8
 
 # Structure and force encoders. kind: pooled = per-protein statistics (mean, std, 10% / 90% quantiles over the residues) read by a small MLP, thousands of
@@ -94,7 +95,8 @@ loss:                         # L = L_task + lambda_align * L_align
   influence: {}               # per-input weight of that term, e.g. {struct: 0.3, force: 0.3}; a term is scaled by the product of the weights of its inputs; missing = 1, 0 = that input does not teach
   lambda_expert: 0.5          # weight of the per-modality auxiliary (expert) losses
   lambda_distill: 0.0         # residual head only: weight of the distillation term, which pulls the sequence-only score towards the combined score (structure and force visible) of the same pass; 0 = off
-  distill_temp: 2.0           # temperature of the distillation (soft probabilities sigmoid(logit / T)); higher = softer
+  distill_temp: 2.0           # temperature of the distillation (soft probabilities sigmoid(logit / T)); higher = softer; also of train.kd_folds
+  kd_weight: 0.5              # train.kd_folds: share of the teacher's soft targets in the student's loss (the rest is the labels)
   gain_l1: 0.0                # residual head only: L1 penalty on the gains g (shrinks modalities that do not help; try 1e-3 .. 1e-2)
   control_lr: 1.0e-2          # learning rate of the contrastive temperature and the modality gates (they need a larger step than the encoders to move)
 
@@ -103,6 +105,8 @@ train:
   solo: null                 # struct | force: train that modality's network alone (phase A only), scored without the sequence: a single-input baseline run. null = the normal run
   teacher_epochs: 30         # max epochs of each teacher's own phase (early stopping on its own validation score)
   joint_epochs: 30           # Phase J (only when a non-seq teacher is listed): all modalities co-adapt under the contrastive loss (loss.align) before the teachers are frozen
+  kd_folds: 0                # K >= 2: distillation from privileged inputs: the run's recipe (every input it names) is the teacher, trained K times on 4/5 of the training
+                             # proteins to score the other 1/5 with every input; a sequence-only model is then trained on the labels and those soft targets (loss.kd_weight). 0 = off
   oof_folds: 0               # K >= 2: the residual gains are learned on cross-fitted teacher scores of the training proteins (K extra teachers per modality, each scoring the fold it did not train on); 0 = the frozen teachers' own scores
   select_on: seq             # the validation path that picks the best epoch of the final phase: seq = the deployed sequence-only path | all = every input the model has
   teacher_dropout: 0.5       # chance a teacher is hidden from the prediction head, so the teacher-free path that is deployed is trained too

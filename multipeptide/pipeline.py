@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 
 from .data import LengthBuckets, ProteinSet, balance_groups, build_records, collate, domain_vocab
 from .diagnostics import alignment_report
-from .losses import align_loss, distill_loss, expert_loss, task_loss
+from .losses import align_loss, distill_loss, expert_loss, soft_target_loss, task_loss
 from .model import MultiPeptide
 from .plm import embed_sequences
 from .targets import PRIMARY, Target, bootstrap_ci, metrics, score
@@ -186,7 +186,7 @@ def fit(model, name, params, epochs, loss_fn, val_use, loaders, targets, cfg, de
         va = score_split(forward_all(model, va_l, targets, dev, val_use), targets)
         sc = mean_score(va)
         hist.append(dict(phase=name, epoch=ep, loss=agg[0], task=agg[1], align=agg[2], expert=agg[3], distill=agg[4], val_score=sc, val={k: v['score'] for k, v in va.items()}))
-        log(f'[{name}] ep{ep:03d} loss {agg[0]:.3f} (task {agg[1]:.3f} align {agg[2]:.3f} expert {agg[3]:.3f}' + (f' distill {agg[4]:.3f}' if l_.get('lambda_distill', 0) > 0 and name in ('student', 'train') else '') + ') | val ' +
+        log(f'[{name}] ep{ep:03d} loss {agg[0]:.3f} (task {agg[1]:.3f} align {agg[2]:.3f} expert {agg[3]:.3f}' + (f' distill {agg[4]:.3f}' if (l_.get('lambda_distill', 0) > 0 and name in ('student', 'train')) or name == 'kd-student' else '') + ') | val ' +
             ' '.join(f"{k}={v['score']:.3f}" for k, v in va.items()) + f' | T={1 / model.logit_scale.exp().item():.3f} | {t_train:.0f}s train + {time.time() - t0 - t_train:.0f}s val')
         if sc > best:
             best, bad, best_state = sc, 0, copy.deepcopy(model.state_dict())
@@ -259,14 +259,15 @@ def make_loaders(recs, plm, dv, fstates, targets, t_):
 
 
 @torch.no_grad()
-def expert_logits(model, loader, k, dev):
-    """Raw expert logits of modality k alone, [proteins, sum of the targets' outputs], with the protein ids."""
+def collect_logits(model, loader, dev, use=None, expert=None):
+    """Logits [proteins, sum of the targets' outputs] with the protein ids: the prediction before the output link on path `use`, or the expert head of
+    modality `expert` alone."""
     model.eval()
     ids, rows = [], []
     for b in loader:
-        o = model(to_dev(b, dev), use=(k,))
+        o = model(to_dev(b, dev), (expert,) if expert else use)
         ids += b['ids']
-        rows.append(torch.cat([o['expert'][k][t.name] for t in model.targets], -1).cpu())
+        rows.append(torch.cat([(o['expert'][expert] if expert else o['logits'])[t.name] for t in model.targets], -1).cpu())
     return ids, torch.cat(rows).numpy() if rows else np.zeros((0, sum(model.outs)), np.float32)
 
 
@@ -278,6 +279,17 @@ def cross_fit_gap(model, loader, oof, tk, targets, dev):
     return mean_score(score_split(acc, targets)), mean_score(score_split(alt, targets))
 
 
+def training_folds(cfg, recs, k, setting, salt):
+    """{training protein id: fold 0 .. k-1}: the training proteins split by relative group into k folds of similar size (a group never straddles two)."""
+    train = [r for r in recs if r['split'] == 'train']
+    members = {}
+    for i, r in enumerate(train):
+        members.setdefault(r['group'], []).append(i)
+    assert 2 <= k <= len(members), f'{setting}={k} must be between 2 and the number of training groups ({len(members)})'
+    where = balance_groups(list(members.values()), [len(train) / k] * k, np.random.default_rng(cfg['data'].get('split_seed', 0) + salt))
+    return {train[i]['id']: where[j] for j, ix in enumerate(members.values()) for i in ix}
+
+
 def cross_fit_teachers(cfg, recs, plm, dv, fstates, targets, teachers, dev, log):
     """Teacher scores of the training proteins that no teacher was trained on (stacking). A frozen teacher fits the training proteins far better
     than it will fit anyone else, so the gains g of the residual head, learned on those in-sample scores, over-trust it. For each teacher modality
@@ -286,13 +298,7 @@ def cross_fit_teachers(cfg, recs, plm, dv, fstates, targets, teachers, dev, log)
     validation, test and deployment are still the ones trained on all training proteins."""
     t_ = cfg['train']
     k = int(t_['oof_folds'])
-    train = [r for r in recs if r['split'] == 'train']
-    members = {}
-    for i, r in enumerate(train):
-        members.setdefault(r['group'], []).append(i)
-    assert 2 <= k <= len(members), f'train.oof_folds={k} must be between 2 and the number of training groups ({len(members)})'
-    where = balance_groups(list(members.values()), [len(train) / k] * k, np.random.default_rng(cfg['data'].get('split_seed', 0) + 17))
-    fold = {train[i]['id']: where[j] for j, ix in enumerate(members.values()) for i in ix}
+    fold = training_folds(cfg, recs, k, 'train.oof_folds', 17)
     out = {}
     for tk in teachers:
         out[tk] = {}
@@ -303,7 +309,7 @@ def cross_fit_teachers(cfg, recs, plm, dv, fstates, targets, teachers, dev, log)
             m = MultiPeptide(cfg, targets, len(dv), fstates).to(dev)
             tr_l, va_l = (make_loader(sub, s, plm, dv, fstates, targets, t_, train=s == 'train') for s in ('train', 'valid'))
             fit_teacher(m, tk, (tr_l, va_l), targets, cfg, dev, lambda msg, f=f: log(f'[cross-fit {f + 1}/{k}] ' + msg), freeze=False)
-            ids, lg = expert_logits(m, make_loader(sub, 'held', plm, dv, fstates, targets, t_), tk, dev)
+            ids, lg = collect_logits(m, make_loader(sub, 'held', plm, dv, fstates, targets, t_), dev, expert=tk)
             out[tk].update(zip(ids, lg))
             log(f'[cross-fit:{tk}] fold {f + 1}/{k}: {len(held)} training proteins scored by a teacher that did not see them')
             del m
@@ -360,17 +366,7 @@ def save_and_evaluate(model, cfg, targets, fstates, dv, loaders, student, hist, 
     return res
 
 
-def train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log):
-    """A single-input baseline (train.solo = struct | force): the modality's network is trained alone on the targets, early-stopped on its own
-    validation score, and scored without the sequence. No sequence training, no other modality, no contrastive term, no residual gains. This is
-    the same phase A the teachers go through, as a run of its own."""
-    assert solo != 'seq' and solo in model.mods, f"train.solo must name a non-sequence modality of this run ({list(model.mods)}), got {solo!r}"
-    log(f'[train] {out_dir}: solo {solo}: trained alone on the targets, scored without the sequence')
-    hist = fit_teacher(model, solo, loaders[:2], targets, cfg, dev, log, freeze=False)
-    return save_and_evaluate(model, cfg, targets, fstates, dv, loaders, (solo,), hist, dev, out_dir)
-
-
-def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
+def fit_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
     """Three-phase multi-teacher training when train.teachers is set:
 
       A) expert warmup per listed teacher modality (seq included when listed);
@@ -378,11 +374,11 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
       freeze) struct/force (never seq) encoder/norm/expert locked; their projection heads stay trainable;
       B) deploy-path training: task + contrastive align + student experts; model selection on seq-only.
 
-    Seq is always part of the deploy path even when listed as a teacher. Without teachers: a single phase."""
+    Seq is always part of the deploy path even when listed as a teacher. Without teachers: a single phase.
+    -> (model, loaders, deployed path, history, domain vocabulary)."""
     t_, l_ = cfg['train'], cfg['loss']
     random.seed(t_['seed']); np.random.seed(t_['seed']); torch.manual_seed(t_['seed'])
     dev = device()
-    os.makedirs(out_dir, exist_ok=True)
     use_domains = bool(cfg['structure'].get('domains', False)) and bool(cfg['structure'].get('as_modality', True))
     dv = domain_vocab(recs, cfg['data']['domain_min_count']) if use_domains and any(r['ipr'] for r in recs) else []
     if dv:
@@ -406,8 +402,10 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         assert model.residual, "loss.lambda_distill needs model.head=residual: only there is the sequence-only score a part of the prediction that the combined score adds to"
         assert not solo and len(model.mods) > 1, 'loss.lambda_distill needs the sequence and at least one more input (it teaches the sequence path what they add)'
         assert l_['distill_temp'] > 0, 'loss.distill_temp must be positive'
-    if solo:
-        return train_solo(solo, model, cfg, loaders, targets, fstates, dv, dev, out_dir, log)
+    if solo:            # a single-input baseline: the modality's network trained alone (phase A), scored without the sequence
+        assert solo != 'seq' and solo in model.mods, f"train.solo must name a non-sequence modality of this run ({list(model.mods)}), got {solo!r}"
+        log(f'[train] {out_dir}: solo {solo}: trained alone on the targets, scored without the sequence')
+        return model, loaders, (solo,), fit_teacher(model, solo, loaders[:2], targets, cfg, dev, log, freeze=False), dv
     teacher = pick_teachers(cfg, model)
     # Seq is never frozen: even if listed as a teacher it remains the deploy / student path.
     freeze_teachers = [k for k in teacher if k != 'seq']
@@ -473,8 +471,80 @@ def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
         model.set_drop(None)
         assert all(torch.equal(a.cpu(), p.detach().cpu()) for a, p in zip(snapshot, frozen_params)), 'BUG: the frozen teacher changed during phase B'
         log('[teacher] verified: teacher weights identical after phase B (frozen)')
+    return model, loaders, ('seq',), hist, dv
 
-    return save_and_evaluate(model, cfg, targets, fstates, dv, loaders, ('seq',), hist, dev, out_dir)
+
+def cross_fit_fusion(cfg, recs, plm, fstates, targets, dev, log, out_dir):
+    """The teacher of train.kd_folds: soft targets for the training proteins from a model that did not see them. The training proteins are split by
+    relative group into K folds; for each fold the run's own recipe (its inputs, head and phases) is trained on the other folds, its epoch picked on the
+    validation proteins with every input (train.select_on=all: the teacher is the best fusion model, not the best sequence model), and it scores the held-out
+    fold with every input. -> ({protein id: logits}, cross-fitted score of the teacher on the training proteins)."""
+    t_ = cfg['train']
+    k = int(t_['kd_folds'])
+    fold = training_folds(cfg, recs, k, 'train.kd_folds', 29)
+    tc = copy.deepcopy(cfg)
+    tc['train'].update(kd_folds=0, select_on='all')
+    soft, preds = {}, []
+    for f in range(k):
+        # the held-out fold is the teacher's 'test' split; the run's own test proteins take no part
+        sub = [dict(r, split='test' if fold.get(r['id']) == f else ('unused' if r['split'] == 'test' else r['split'])) for r in recs]
+        tc['train']['seed'] = t_['seed'] + 2000 + f
+        msg = lambda x, f=f: log(f'[kd-teacher {f + 1}/{k}] ' + x)
+        model, loaders = fit_model(tc, sub, targets, plm, fstates, out_dir, msg)[:2]
+        ids, lg = collect_logits(model, loaders[2], dev)
+        soft.update(zip(ids, lg))
+        preds.append(forward_all(model, loaders[2], targets, dev))
+        msg(f'{len(ids)} training proteins scored with every input by a teacher that did not see them')
+        del model
+    acc = {key: {t.name: np.concatenate([p[key][t.name] for p in preds]) for t in targets} for key in ('pred', 'y', 'm')}
+    acc['groups'] = sum((p['groups'] for p in preds), [])
+    return soft, mean_score(score_split(acc, targets))
+
+
+def train_kd(cfg, recs, targets, plm, fstates, out_dir, log=print):
+    """Distillation from privileged inputs (train.kd_folds = K >= 2; Vapnik & Izmailov 2015, Lopez-Paz et al. 2016). The teacher is the run's recipe with
+    every input it names (cross_fit_fusion: K models, each scoring the training proteins it did not train on, so its soft targets are not memorised labels);
+    the student is a sequence-only model, the architecture of `seq_only`, trained on (1 - loss.kd_weight) x the labels + loss.kd_weight x the teacher's soft
+    targets at temperature loss.distill_temp, and early-stopped on its validation score. The same run with a sequence-only recipe is the control: its
+    teacher knows nothing the student cannot see, so it measures what distillation does by itself (smoothing the labels); any difference between the two
+    students is what structure and force taught."""
+    t_, l_ = cfg['train'], cfg['loss']
+    assert not t_.get('solo'), 'train.kd_folds and train.solo exclude each other'
+    assert 0 < l_['kd_weight'] <= 1 and l_['distill_temp'] > 0, 'loss.kd_weight must be in (0, 1] and loss.distill_temp positive'
+    dev = device()
+    os.makedirs(out_dir, exist_ok=True)
+    soft, teacher_score = cross_fit_fusion(cfg, recs, plm, fstates, targets, dev, log, out_dir)
+    log(f'[kd] teacher score on the training proteins (cross-fitted, every input): {teacher_score:.3f}')
+    sc = copy.deepcopy(cfg)                                   # the student: the sequence encoder alone, as in seq_only
+    sc['structure'].update(use=False, as_modality=False)
+    sc['forces']['tsv'] = None
+    sc['features'] = []
+    sc['train'].update(teachers=[], kd_folds=0)
+    random.seed(t_['seed']); np.random.seed(t_['seed']); torch.manual_seed(t_['seed'])
+    model = MultiPeptide(sc, targets, 0, ()).to(dev)
+    tr = make_loader(recs, 'train', plm, [], (), targets, t_, train=True, oof={'kd': soft})
+    loaders = (tr, *(make_loader(recs, s_, plm, [], (), targets, t_) for s_ in ('valid', 'test')))
+    a = l_['kd_weight']
+    log(f'[kd] {out_dir}: sequence-only student, loss = {1 - a:.2f} x labels + {a:.2f} x soft targets (T={l_["distill_temp"]}) '
+        f'params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M device={dev}')
+
+    def kd_loss(m_, bd, gid):
+        out = m_(bd)
+        lt = task_loss(out, bd, targets)
+        ld = soft_target_loss(out, bd['oof']['kd'], targets, l_['distill_temp'])
+        return (1 - a) * lt + a * ld, [lt.item(), 0.0, 0.0, ld.item()]
+    hist = [dict(phase='kd-teacher', epoch=0, val_score=teacher_score)]
+    h, _ = fit(model, 'kd-student', [p for p in model.parameters() if p.requires_grad], t_['epochs'], kd_loss, ('seq',), loaders[:2], targets, sc, dev, log)
+    return save_and_evaluate(model, sc, targets, (), [], loaders, ('seq',), hist + h, dev, out_dir)
+
+
+def train_model(cfg, recs, targets, plm, fstates, out_dir, log=print):
+    """Train one model (fit_model, or the distilled sequence model of train.kd_folds) and write its checkpoint and validation / test scores."""
+    if int(cfg['train'].get('kd_folds') or 0):
+        return train_kd(cfg, recs, targets, plm, fstates, out_dir, log)
+    model, loaders, path, hist, dv = fit_model(cfg, recs, targets, plm, fstates, out_dir, log)
+    os.makedirs(out_dir, exist_ok=True)
+    return save_and_evaluate(model, cfg, targets, fstates, dv, loaders, path, hist, device(), out_dir)
 
 
 def run_training(cfg, log=print):

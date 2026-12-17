@@ -6,7 +6,7 @@ protein id of your table), `resname`, and many feature columns plus their class-
 For each protein the rows are aligned (sequence alignment of the MD residue names) to the C-alpha residues of the structure the model uses,
 because every per-residue array is indexed on the structure. Structure residues with no MD residue (the simulated systems are often truncated
 at the tails) are NaN = masked, never filled. NaN feature values (dihedrals that are not defined, rare residue classes) become 0 and the
-three chi / side-chain-axis columns also get a missing-value flag channel. `forces.features` lists the feature columns used as channels (the rest of the table is ignored). A protein whose structure is covered less than `forces.min_coverage`
+three chi / side-chain-axis columns also get a missing-value flag channel (the pooled encoder uses the flags as per-channel masks, not as inputs). `forces.features` lists the feature columns used as channels (the rest of the table is ignored). A protein whose structure is covered less than `forces.min_coverage`
 gets no force input. Arrays are written to <cache_dir>/forces/ and read by the normal per-residue array path (features.py)."""
 import difflib
 import hashlib
@@ -101,9 +101,17 @@ def attach(df, cols, structs, cfg, use_struct, log=print):
     """Add df['__force_file'] (path of the protein's force array, '' = none) and register the `force` feature group
     (unless forces.modality is false: then the force table only chooses the proteins). Arrays need the structure, so without one nothing is built."""
     fc = cfg['forces']
+    files, names = prepare(df, cols, structs, cfg, log) if use_struct else ('', load(fc)[1])
     if fc.get('modality', True) and not any(f.get('name') == 'force' for f in cfg.get('features') or []):
-        cfg['features'] = (cfg.get('features') or []) + [dict(name='force', file_column='__force_file')]
-    df['__force_file'] = prepare(df, cols, structs, cfg, log)[0] if use_struct else ''
+        cfg['features'] = (cfg.get('features') or []) + [dict(name='force', file_column='__force_file', missing_flags=missing_flags(names, fc.get('suffix', '_z')))]
+    df['__force_file'] = files
+
+
+def missing_flags(names, suffix):
+    """[[flag channel, the channel it flags (-1 = not a channel)], ...] for the `<feature>_missing` channels of `names`: the pooled encoder takes each
+    flagged channel's statistics over the residues where it is defined and leaves the flags (functions of the amino-acid type) out."""
+    return [[i, names.index(n[:-len('_missing')] + suffix) if n[:-len('_missing')] + suffix in names else -1]
+            for i, n in enumerate(names) if n.endswith('_missing')]
 
 
 def prepare(df, cols, structs, cfg, log=print):

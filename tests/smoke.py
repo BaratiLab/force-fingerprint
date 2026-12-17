@@ -312,6 +312,10 @@ def study_variants():
     dis = {n: c for n, c in zip(ARMS, cmds) if 'loss.lambda_distill' in c}
     assert set(dis) == {'dis_struct_force', 'cr_dis_struct_force'} and all('loss.lambda_distill=1.0' in c and 'model.head=residual' in c for c in dis.values()), 'only the two distillation arms distil, with the residual head'
     assert 'loss.lambda_align=0' in dis['dis_struct_force'] and 'loss.lambda_align=0' not in dis['cr_dis_struct_force'], 'distillation alone has no contrastive term; with the main test it keeps it'
+    kd = {n: c for n, c in zip(ARMS, cmds) if 'train.kd_folds' in c}
+    assert set(kd) == {'kd_struct_force', 'kd_seq'} and all('train.kd_folds=5' in c and 'loss.lambda_align=0' in c for c in kd.values()), 'two distilled students, residual-only teachers'
+    assert '--structure off' in kd['kd_seq'] and '--force-tsv' not in kd['kd_seq'] and 'train.teachers=[struct,force]' in kd['kd_struct_force'], 'kd_seq: sequence-only teachers'
+    assert [n for n, c in zip(ARMS, cmds) if 'seq_encoder.kind=pooled' in c] == ['seq_only_pooled'], 'only seq_only_pooled changes the sequence encoder'
     cube = next(c for n, c in zip(ARMS, cmds) if n == 'cube_struct_force')
     assert 'loss.align=cube' in cube and 'loss.influence' not in cube, 'the cube arm changes only the contrastive loss'
     for name, w in (('cr_struct_force_w03', '0.3'), ('cr_struct_force_w01', '0.1')):
@@ -401,7 +405,7 @@ def pooled_encoders():
     rotation and translation, the length + composition setting ignores the force values, a bad setting stops the run, and the default encoders are two
     orders of magnitude smaller than the graph networks."""
     import torch
-    from multipeptide.model import MultiPeptide, PooledArrayEncoder, PooledStructEncoder, masked_stats, residue_descriptors
+    from multipeptide.model import MultiPeptide, PooledArrayEncoder, PooledSeqEncoder, PooledStructEncoder, masked_stats, residue_descriptors
     torch.manual_seed(0)
     x, m = torch.randn(3, 40, 5), torch.ones(3, 40, dtype=torch.bool)
     m[1, 20:], m[2] = False, False
@@ -423,6 +427,25 @@ def pooled_encoders():
     g = dict(f, x=torch.randn(2, 50, 5))
     assert torch.allclose(lc(f, batch), lc(g, batch)), 'length + composition must not read the force values'
     assert PooledStructEncoder(dict(dim=16), 0.0)(batch).shape == (2, 16)
+    m3 = torch.rand(3, 40, 5) > 0.3
+    per = masked_stats(x, m3)
+    for c in range(5):                                                                   # a per-channel mask gives each channel the statistics of its own residues
+        assert torch.allclose(per[:, [c, 5 + c, 10 + c, 15 + c]], masked_stats(x[..., c:c + 1], m3[..., c]), atol=1e-5)
+    # channel 2 flags where channel 0 is undefined (as chi1 for Gly / Ala): channel 0 is read only where it is defined, and the flag is not an input
+    fst = dict(dim=3, vec_dim=0, missing_flags=[[2, 0]], mean=[0.0, 0.0, 0.5], std=[1.0, 1.0, 0.5])
+    enc = PooledArrayEncoder(fst, 16, 0.0).eval()
+    fx = torch.randn(2, 50, 3)
+    fx[..., 2] = torch.where(torch.rand(2, 50) < 0.3, 1.0, -1.0)                       # standardised flag: 1 = undefined, -1 = defined
+    fa = dict(x=fx, xmask=torch.ones(2, 50, dtype=torch.bool), vec=None)
+    fb = dict(fa, x=torch.where((fx[..., 2:] > 0) & (torch.arange(3) == 0), torch.randn_like(fx) * 9, fx))
+    assert torch.allclose(enc(fa, batch), enc(fb, batch), atol=1e-5), 'a flagged channel must be read only where it is defined'
+    assert enc.net[0].in_features == 4 * 2, 'the missing-value flag is a mask, not an input'
+    sm = torch.ones(2, 30, dtype=torch.bool)
+    sm[1, 20:] = False
+    plm = torch.randn(2, 30, 24)
+    sb = dict(mask=sm, plm=plm)
+    se = PooledSeqEncoder(16, 0.0, 24).eval()
+    assert torch.allclose(se(sb)[1], se(dict(mask=sm[1:, :20], plm=plm[1:, :20]))[0], atol=1e-5), 'the pooled sequence encoder ignores padding'
     try:
         PooledArrayEncoder(dict(dim=5, vec_dim=0), 16, 0.0, ['mean', 'nope'])
     except AssertionError as e:
@@ -533,7 +556,9 @@ def metric_and_study_consistency():
     assert all(x in compare_arms.ARMS for v in compare_arms.LATE.values() for x in v), 'late fusion blends single-input arms'
     D = compare_arms.DEPLOYED
     assert all(compare_arms.ARMS[n + D] == (v, 'sequence') for n, (v, inf) in compare_arms.ARMS.items() if inf.startswith('sequence+')), 'every arm given extra inputs at inference is also scored deployed (sequence only)'
-    assert all(n.endswith(D) for pr in compare_arms.PRIMARY for n in pr[:1]) and compare_arms.PRIMARY[0][1] == 'sequence', 'the primary comparisons are about teaching: the deployed sequence path'
+    assert all(n.endswith(D) for pr in compare_arms.PRIMARY[:2] for n in pr[:1]) and compare_arms.PRIMARY[0][1] == 'sequence', 'the primary comparisons are about teaching: the deployed sequence path'
+    assert compare_arms.PRIMARY[2] == ('student of seq+struct+force', 'student of sequence') and all(compare_arms.ARMS[n][1] == 'sequence' for n in compare_arms.PRIMARY[2]), \
+        'the distilled students are compared with each other: same training, teachers with and without structure and force'
     print('  ok  Fmax counts only annotated proteins; one label builder; every variant is compared deployed and with its inputs; primary pairs (teaching) come first', flush=True)
 
 
@@ -865,6 +890,19 @@ if __name__ == '__main__':
     assert r.returncode != 0 and 'loss.lambda_distill needs the sequence and at least one more input' in r.stderr, 'distillation without another input must stop the run\n' + r.stderr[-600:]
     print('  ok  distillation needs the residual head and a second input: both mistakes stop the run', flush=True)
 
+    print('distillation from privileged inputs: cross-fitted teachers with structure, a sequence-only student')
+    kd, out = train('A_kd', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'train.kd_folds=2'], stdin=subprocess.DEVNULL)
+    assert out.count('training proteins scored with every input by a teacher that did not see them') == 2 * 2, 'two teachers per target model\n' + out[-1500:]
+    assert '[kd] teacher score on the training proteins' in out and '[kd-student]' in out and ' distill ' in out, out[-1500:]
+    import torch
+    ck = torch.load(glob.glob(os.path.join(kd, 'per_target', '*', 'best.pt'))[0], map_location='cpu')
+    assert not ck['features'] and not ck['cfg']['structure']['use'] and not any(k.startswith('enc.struct') for k in ck['model']), 'the student is a sequence-only model'
+    show('A  student of cross-fitted sequence + structure teachers', kd)
+    predict('A  predict with the distilled student (sequence only)', kd, CSV, False, 'sequence-only')
+    r = mp('train', '--csv', CSV, *T2, '--set', *SETS, f'train.out_dir={os.path.join(OUT, "bad_kd_solo")}', 'train.teachers=[struct]', 'train.solo=struct', 'train.kd_folds=2', stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and 'train.kd_folds and train.solo exclude each other' in r.stderr, r.stderr[-600:]
+    print('  ok  distillation from cross-fitted teachers runs end to end; with train.solo it stops the run', flush=True)
+
     print('residue type, cross-fitted teacher scores, epoch picked on every input')
     rt, out = train('A_residue_type', T2, sets=['model.head=residual', 'train.teachers=[struct]', 'train.solo=struct', 'struct_encoder.residue_type=true'], stdin=subprocess.DEVNULL)
     assert '[teacher:struct]' in out and '[student]' not in out, out[-1200:]
@@ -934,6 +972,10 @@ if __name__ == '__main__':
         f9, out = train('F_distill', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]', 'structure.as_modality=true', 'loss.lambda_distill=1.0'], csv=sub, stdin=subprocess.DEVNULL)
         assert 'distill ' in out and 'teacher weights identical after phase B (frozen)' in out and '[joint] aligning' in out, out[-1500:]
         show('F  sequence + structure + force, contrastive (3 pairs) + residual + distillation', f9)
+        f10, out = train('F_kd', fargs, sets=['data.min_label_count=3', 'model.head=residual', 'loss.gain_l1=0.001', 'train.teachers=[struct,force]', 'structure.as_modality=true',
+                                              'train.joint_epochs=0', 'loss.lambda_align=0', 'train.kd_folds=2'], csv=sub, stdin=subprocess.DEVNULL)
+        assert out.count('by a teacher that did not see them') == 2 and '[kd-student]' in out and out.count("freeze=['struct', 'force']") == 2, out[-1500:]
+        show('F  sequence-only student of cross-fitted sequence + structure + force teachers', f10)
         f8, out = train('F_lc', fargs, sets=[*fsets, 'train.teachers=[force]', 'train.joint_epochs=0', 'loss.lambda_align=0', 'force_encoder.stats=[length,composition]'], csv=sub, stdin=subprocess.DEVNULL)
         assert "freeze=['force']" in out, out[-1500:]
         show('F  sequence + length and composition in place of force (the control)', f8)

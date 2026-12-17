@@ -21,13 +21,18 @@ MLP of a few thousand weights; the graph networks of the earlier studies are the
               res_struct        sequence + structure           residual head only
               res_force         sequence + force               residual head only
               res_struct_force_graph | cr_struct_force_graph   the residual-only arm and the main test with 256-wide, 8-layer graph networks instead of the pooled encoders
+  teaching    kd_struct_force   a sequence-only student trained on the labels and on the soft targets of cross-fitted sequence + structure + force models
+                                (train.kd_folds=5: the residual-only recipe, trained 5 times on 4/5 of the training proteins, scores the other 1/5 with every input)
+              kd_seq            its control: the same with sequence-only teachers; what structure and force teach is kd_struct_force minus kd_seq
   baselines   seq_only          sequence only                  (removes structure and force)
+              seq_only_pooled   sequence only, the mean ESM-2 embedding read by a small MLP instead of the transformer (the student's capacity)
               struct_only       structure only                 trained alone on the labels, scored without the sequence (single-input baseline)
               force_only        force only                     the same for the force encoder
   controls    res_lc            sequence + length and amino-acid composition in place of force   (residual only): a force gain counts only if it beats this
               res_force_shuf    sequence + force with every protein's force rows in random order  (residual only)
   probes      probe_lc | probe_force | probe_esm | probe_esm_lc | probe_esm_force   logistic regressions on per-protein summaries (pooled_probe.py), written as extra arms
   optional    (--extra; compared by compare_arms.py when present)
+              kd_cr_struct_force | kd_struct | kd_force   the distilled student taught by the main-test recipe, by sequence + structure, by sequence + force
               res_struct_force_oof | cr_struct_force_oof   the residual-only arm and the main test with the gains learned on cross-fitted teacher scores
                                                            (train.oof_folds=5: each teacher also trained on 4/5 of the training proteins to score the other 1/5)
               dis_struct | dis_force | dis_struct_force_oof   distillation with one teacher, and with the combined score built on cross-fitted teacher scores
@@ -92,6 +97,7 @@ AA = ['struct_encoder.residue_type=true', 'force_encoder.residue_type=true']   #
 GRAPH = ['struct_encoder.kind=graph', 'struct_encoder.dim=256', 'force_encoder.kind=graph', 'force_encoder.dim=256']   # the 256-wide, 8-layer graph networks of the earlier studies
 DISTILL = ['loss.lambda_distill=1.0']                                          # teaching by imitation: the sequence-only score is pulled towards the combined score (residual head)
 LC = ['force_encoder.stats=[length,composition]']                              # the force input replaced by the chain's length and amino-acid composition (control)
+KD = ['train.kd_folds=5']                                                      # distillation from privileged inputs: the recipe is the teacher, a sequence-only model the student
 
 # name -> (structure flag of `mp.py train`, uses the force table, extra --set, contrastive)
 VARIANTS = {
@@ -108,6 +114,9 @@ VARIANTS = {
     'res_struct':          ('on', False, STRUCT, False),
     'res_force':           ('on', True, FORCE, False),
     'seq_only':            ('off', False, ['train.teachers=[]'], False),
+    'seq_only_pooled':     ('off', False, ['train.teachers=[]', 'seq_encoder.kind=pooled'], False),   # the sequence model with the mean embedding and a small MLP
+    'kd_struct_force':     ('on', True, [*BOTH, *KD], False),                 # a sequence-only student taught by cross-fitted sequence + structure + force models
+    'kd_seq':              ('off', False, ['train.teachers=[]', *KD], False),  # its control: the same with sequence-only teachers (distillation by itself)
     'struct_only':         ('on', False, [*STRUCT, 'train.solo=struct'], False),                # single-input baselines: the network trained alone, no sequence
     'force_only':          ('on', True, [*FORCE, 'train.solo=force'], False),
     'res_struct_force_graph': ('on', True, [*BOTH, *GRAPH], False),                 # the graph networks instead of the pooled encoders
@@ -116,6 +125,9 @@ VARIANTS = {
     'cr_struct_force_shuf': ('on', True, [*BOTH, 'forces.shuffle=residues'], True),      # control: the force rows of every protein are put in random order (the residue
     'res_force_shuf':      ('on', True, [*FORCE, 'forces.shuffle=residues'], False),     # correspondence is destroyed, the protein's force statistics are kept)
     # extensions (--variants): each changes one thing of a residual-only or main-test arm
+    'kd_cr_struct_force':  ('on', True, [*BOTH, *KD], True),                  # the student taught by cross-fitted main-test models
+    'kd_struct':           ('on', False, [*STRUCT, *KD], False),              # taught by sequence + structure, and by sequence + force
+    'kd_force':            ('on', True, [*FORCE, *KD], False),
     'res_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], False),            # the gains are learned on cross-fitted teacher scores of the training proteins
     'cr_struct_force_oof': ('on', True, [*BOTH, 'train.oof_folds=5'], True),              # the same for the main test
     'dis_struct':          ('on', False, [*STRUCT, *DISTILL], False),            # distillation with one teacher
@@ -147,9 +159,9 @@ SWEEP = [n for n in VARIANTS if n.startswith(('struct_only_', 'force_only_'))]
 MAIN = 'cr_struct_force'
 CONTRASTIVE_ONLY = {'con_struct_force'}
 ARMS = ['cr_struct_force', 'cube_struct_force', 'cr_struct_force_w03', 'cr_struct_force_w01', 'res_struct_force', 'dis_struct_force', 'cr_dis_struct_force', 'con_struct_force', 'cr_struct', 'cr_force', 'res_struct', 'res_force',
-        'res_struct_force_graph', 'cr_struct_force_graph', 'res_lc', 'res_force_shuf', 'seq_only', 'struct_only', 'force_only']
+        'res_struct_force_graph', 'cr_struct_force_graph', 'res_lc', 'res_force_shuf', 'kd_struct_force', 'kd_seq', 'seq_only', 'seq_only_pooled', 'struct_only', 'force_only']
 CONTROLS = ['cr_struct_force_shuf']                        # shuffled-force control of the main test: add it (--extra) when a force arm shows a gain
-EXTENSIONS = ['res_struct_force_oof', 'cr_struct_force_oof', 'dis_struct', 'dis_force', 'dis_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
+EXTENSIONS = ['kd_cr_struct_force', 'kd_struct', 'kd_force', 'res_struct_force_oof', 'cr_struct_force_oof', 'dis_struct', 'dis_force', 'dis_struct_force_oof', 'res_struct_force_selall', 'res_struct_force_aa', 'struct_aa_only', 'force_aa_only']   # optional, compared when present
 DEFAULT_VARIANTS = ','.join(ARMS)
 
 

@@ -1,4 +1,6 @@
 import math
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -62,6 +64,19 @@ class SeqEncoder(nn.Module):
         x = self.inp(batch['plm'])
         x = x + self.pos(torch.arange(x.shape[1], device=x.device))
         return self.pool(self.norm(self.enc(x, src_key_padding_mask=~mask)), mask)
+
+
+class PooledSeqEncoder(nn.Module):
+    """Frozen protein-language-model residue embeddings -> mean over the residues -> small MLP (seq_encoder.kind=pooled). The read-out a linear probe
+    on the mean embedding uses, with a few hundred thousand weights instead of the transformer's millions."""
+    def __init__(self, dim, dropout, plm_dim, view_drop=0.0):
+        super().__init__()
+        self.view_drop = view_drop
+        self.net = nn.Sequential(nn.LayerNorm(plm_dim), nn.Linear(plm_dim, dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim, dim), nn.LayerNorm(dim))
+
+    def forward(self, batch):
+        m = view_mask(batch['mask'], self.view_drop, self.training).unsqueeze(-1).to(batch['plm'].dtype)
+        return self.net((batch['plm'] * m).sum(1) / m.sum(1).clamp(min=1))
 
 
 # ----------------------------------------------------------------------------- graph
@@ -242,12 +257,13 @@ LENGTH_REF, COMPOSITION_SCALE = 256.0, 10.0           # length enters as log2(n 
 
 
 def masked_stats(x, m, stats=POOL_STATS):
-    """x [B, L, C] values, m [B, L] the residues that count -> [B, len(stats) * C]: the mean, standard deviation and 10% / 90% quantiles of every channel over
-    the counted residues, in the order of `stats`. A protein with no counted residue gives zeros."""
+    """x [B, L, C] values, m [B, L] the residues that count (or [B, L, C]: per channel) -> [B, len(stats) * C]: the mean, standard deviation and 10% / 90%
+    quantiles of every channel over its counted residues, in the order of `stats`. A channel with no counted residue gives zeros."""
     if not stats:
         return x.new_zeros(x.shape[0], 0)
-    mf = m.unsqueeze(-1).to(x.dtype)
-    n = m.sum(1, keepdim=True).clamp(min=1).to(x.dtype)
+    m = m if m.dim() == 3 else m.unsqueeze(-1).expand_as(x)
+    mf = m.to(x.dtype)
+    n = mf.sum(1).clamp(min=1)
     mean = (x * mf).sum(1) / n
     out = {'mean': mean}
     if 'std' in stats:
@@ -258,17 +274,18 @@ def masked_stats(x, m, stats=POOL_STATS):
 
 
 def masked_quantiles(x, m, qs):
-    """x [B, L, C], m [B, L] -> one [B, C] tensor per q of `qs`: the linearly interpolated quantile of each channel over the counted residues (zeros when
-    none). Sort-based, because torch.nanquantile returns wrong values on the Apple GPU backend."""
-    n = m.sum(1)                                                                 # [B]
-    xs = x.masked_fill(~m.unsqueeze(-1), float('inf')).sort(1).values            # the counted values first, ascending
+    """x [B, L, C], m [B, L] or [B, L, C] -> one [B, C] tensor per q of `qs`: the linearly interpolated quantile of each channel over its counted residues
+    (zeros when none). Sort-based, because torch.nanquantile returns wrong values on the Apple GPU backend."""
+    m = m if m.dim() == 3 else m.unsqueeze(-1).expand_as(x)
+    n = m.sum(1)                                                                 # [B, C]
+    xs = x.masked_fill(~m, float('inf')).sort(1).values                          # the counted values first, ascending
     out = []
     for q in qs:
         pos = q * (n - 1).clamp(min=0).to(x.dtype)
         lo, hi = pos.floor().long(), pos.ceil().long()
-        w = (pos - lo.to(x.dtype)).unsqueeze(-1)
-        a, b = (xs.gather(1, i.view(-1, 1, 1).expand(-1, 1, x.shape[2])).squeeze(1) for i in (lo, hi))
-        out.append(torch.where((n > 0).unsqueeze(-1), a + w * (b - a), torch.zeros_like(a)))
+        w = pos - lo.to(x.dtype)
+        a, b = (xs.gather(1, i.unsqueeze(1)).squeeze(1) for i in (lo, hi))
+        out.append(torch.where(n > 0, a + w * (b - a), torch.zeros_like(a)))
     return out
 
 
@@ -325,23 +342,41 @@ class PooledStructEncoder(nn.Module):
 
 class PooledArrayEncoder(nn.Module):
     """Per-residue values from files (the force channels) as one short vector: the statistics `stats` of every channel over the residues that have values
-    (mean, std, p10, p90), read by a small MLP. The extra entries of `stats` replace or add inputs that do not depend on the values: 'length' and
-    'composition' (the size and amino-acid fractions of the structure's chain). With only those two it is the length + composition control of the study.
-    force_encoder.residue_type adds the composition. A protein-level `vec` is appended when the files have one; the residue `prior` is not used."""
+    (mean, std, p10, p90), read by a small MLP. A channel that is undefined for some residue types (chi1 / chi2 / the side-chain axis: no side chain, no
+    chi2) has a missing-value flag in the files (`missing_flags` of the feature state); its statistics are taken over the residues where it is defined, and
+    the flags themselves are not an input: they are functions of the amino-acid type, so their means are the chain's composition, which the sequence encoder
+    knows and through which the contrastive term could match a protein's sequence to its force input without any physics. The extra entries of `stats` replace
+    or add inputs that do not depend on the values: 'length' and 'composition' (the size and amino-acid fractions of the structure's chain). With only those
+    two it is the length + composition control of the study. force_encoder.residue_type adds the composition. A protein-level `vec` is appended when the
+    files have one; the residue `prior` is not used."""
     def __init__(self, st, dim, dropout, stats=POOL_STATS, residue_type=False):
         super().__init__()
         self.stats = [x for x in stats if x in POOL_STATS]
         self.length, self.comp = 'length' in stats, 'composition' in stats or bool(residue_type)
         unknown = [x for x in stats if x not in (*POOL_STATS, 'length', 'composition')]
         assert not unknown, f'force_encoder.stats: unknown entries {unknown}; choose from {[*POOL_STATS, "length", "composition"]}'
-        din = len(self.stats) * st['dim'] + int(self.length) + N_AA * int(self.comp) + st['vec_dim']
+        flags = [(int(i), int(j)) for i, j in st.get('missing_flags') or []]          # (flag channel, the channel it flags or -1)
+        keep = [c for c in range(st['dim']) if c not in {i for i, _ in flags}]
+        pos = {j: k for k, (_, j) in enumerate(flags) if j >= 0}
+        mean, std = (np.asarray(st[k], np.float32) if flags else None for k in ('mean', 'std'))
+        self.register_buffer('keep', torch.tensor(keep, dtype=torch.long), persistent=False)
+        self.register_buffer('flag_cols', torch.tensor([i for i, _ in flags], dtype=torch.long), persistent=False)
+        self.register_buffer('flag_of', torch.tensor([pos.get(c, len(flags)) for c in keep], dtype=torch.long), persistent=False)   # len(flags) = never missing
+        self.register_buffer('flag_thr', torch.tensor([(0.5 - mean[i]) / std[i] for i, _ in flags], dtype=torch.float32), persistent=False)   # flag 1 after standardising
+        din = len(self.stats) * len(keep) + int(self.length) + N_AA * int(self.comp) + st['vec_dim']
         assert din > 0, 'force_encoder.stats selects no input'
         self.net = nn.Sequential(nn.Linear(din, dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(dim, dim), nn.LayerNorm(dim))
+
+    def channel_mask(self, f, m):
+        """[B, L, kept channels]: the residues of `m` at which each kept channel is defined."""
+        miss = f['x'][..., self.flag_cols] > self.flag_thr                          # [B, L, flags]
+        miss = torch.cat([miss, miss.new_zeros(*miss.shape[:2], 1)], -1)
+        return m.unsqueeze(-1) & ~miss[..., self.flag_of]
 
     def forward(self, f, batch):
         m = batch['smask'] & f['xmask']
         m = torch.where(m.any(1, keepdim=True), m, batch['smask'])               # never an all-masked row
-        x = [masked_stats(f['x'], m, self.stats), size_features(batch['smask'], batch['saa'], self.length, self.comp)]
+        x = [masked_stats(f['x'][..., self.keep], self.channel_mask(f, m), self.stats), size_features(batch['smask'], batch['saa'], self.length, self.comp)]
         if f.get('vec') is not None:
             x.append(f['vec'])
         return self.net(torch.cat(x, -1))
@@ -364,7 +399,7 @@ class MultiPeptide(nn.Module):
     """Modalities: seq | struct | any feature groups (tabular columns / array files).  Each modality m gives a readout h_m.
 
     Contrastive space : z_m = normalise(Projection(h_m)); symmetric InfoNCE between every pair of available modalities, or a three-way InfoNCE per triple
-                        (loss.align; a frozen teacher's projection head stays trainable, see pipeline.train_model).
+                        (loss.align; a frozen teacher's projection head stays trainable, see pipeline.fit_model).
     Prediction        : every modality has an expert head E_m, supervised on its own (auxiliary loss) so every encoder receives gradient even when
                         another modality already fits the training set. Two ways to combine them (model.head):
                         gated    : logits = MLP_int(h) + sum_m w_m * E_m, w_m a per-target softmax over the available modalities; MLP_int is
@@ -385,7 +420,9 @@ class MultiPeptide(nn.Module):
         self.dom = nn.Sequential(nn.Linear(n_domains, dd), nn.GELU()) if use_domains else None
         self.enc, dims = nn.ModuleDict(), {}
         fdim = m.get('feature_dim', 64)
-        self.enc['seq'] = SeqEncoder(s['dim'], s['layers'], s['heads'], m['dropout'], s['plm_dim'], view_drop=vd)
+        assert s.get('kind', 'transformer') in ('transformer', 'pooled'), f"seq_encoder.kind must be 'transformer' or 'pooled', got {s.get('kind')!r}"
+        self.enc['seq'] = (PooledSeqEncoder(s['dim'], m['dropout'], s['plm_dim'], view_drop=vd) if s.get('kind', 'transformer') == 'pooled' else
+                           SeqEncoder(s['dim'], s['layers'], s['heads'], m['dropout'], s['plm_dim'], view_drop=vd))
         dims['seq'] = s['dim']
         if self.struct_modality:
             assert g.get('kind', 'graph') in ('graph', 'pooled'), f"struct_encoder.kind must be 'graph' or 'pooled', got {g.get('kind')!r}"

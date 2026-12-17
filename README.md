@@ -14,7 +14,7 @@ sequence *and* structure, and ships a model that **needs only a sequence at pred
 
 ## Where this fits
 
-**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** sequence + structure + force fingerprints on the MD cohort with contrastive alignment and the residual head together as the main test, and its ablations (residual only, one input removed, a distillation term that pulls the sequence-only score towards the combined score) — one pipeline under `force_modality/` (train every variant, then score each on every subset of its modalities as inference input). See [`force_modality/README.md`](force_modality/README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+**Core tool:** sequence deploy path with optional structure teacher (`benchmark/` for DPFunc MF). **Force study:** sequence + structure + force fingerprints on the MD cohort with contrastive alignment and the residual head together as the main test, and its ablations (residual only, one input removed, a distillation term that pulls the sequence-only score towards the combined score, and a sequence-only student distilled from cross-fitted sequence + structure + force models next to its sequence-taught control) — one pipeline under `force_modality/` (train every variant, then score each on every subset of its modalities as inference input). See [`force_modality/README.md`](force_modality/README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 > **About the bundled demo:** `examples/demo_only_data/` holds a small demo table (section 2). It is for checking that the code runs, **not** a realistic use case - its targets (AlphaFold pLDDT, GO-derived labels) are not properties you would actually predict.
 
